@@ -1,0 +1,18 @@
+DELTA_ROOT="${DELTA_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+
+# shellcheck shell=bash
+
+# compose_prepare <tag>: fetch the tag into the build cache and apply the delta patch; prints the source dir.
+compose_prepare() {
+  local ref="$1"
+  local src="${MCP_GRAFANA_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/mcp-grafana-chromeauth/src}"
+  if [ ! -d "$src/.git" ]; then
+    git clone -q --depth 1 --no-checkout "$GRAFANA_UPSTREAM" "$src" || return 1
+  fi
+  git -C "$src" fetch -q --depth 1 --force origin "refs/tags/$ref:refs/tags/$ref" || return 1
+  git -C "$src" fetch -q --depth 1 --force origin "refs/tags/$GRAFANA_REF:refs/tags/$GRAFANA_REF" 2>/dev/null || true
+  git -C "$src" checkout -qf "refs/tags/$ref" || return 1
+  git -C "$src" clean -qfd
+  git -C "$src" apply --3way "$DELTA_ROOT/mcp-grafana.patch" || return 1
+  printf '%s\n' "$src"
+}

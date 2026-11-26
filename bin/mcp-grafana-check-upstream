@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Upstream tag check + compose proof: --full build/test, --bump pin, --tag release tag. Exit 0 current, 10 bump available.
+set -euo pipefail
+DELTA_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$DELTA_ROOT/UPSTREAM"
+. "$DELTA_ROOT/lib/compose"
+. "$DELTA_ROOT/lib/tags"
+full=0 bump=0 tag=0
+for a in "$@"; do
+  case "$a" in
+    --full) full=1 ;;
+    --bump) bump=1 ;;
+    --tag) tag=1 ;;
+    *) echo "usage: $0 [--full] [--bump] [--tag]" >&2; exit 2 ;;
+  esac
+done
+
+here=$(git -C "$DELTA_ROOT" describe --tags --always --dirty 2>/dev/null || echo "no git")
+latest=$(git ls-remote --tags --refs "$GRAFANA_UPSTREAM" 'refs/tags/v*' | stable_tags | tail -1)
+if [ -z "$latest" ]; then
+  echo "upstream: cannot list tags (offline?) — pin stays $GRAFANA_REF"
+  exit 2
+fi
+create_tag() {
+  local ref="$1" n
+  n=$(git -C "$DELTA_ROOT" tag -l "$ref-chromeauth.*" | sed 's/.*\.//' | sort -n | tail -1)
+  n=$(( ${n:-0} + 1 ))
+  git -C "$DELTA_ROOT" tag "$ref-chromeauth.$n"
+  echo "tagged $ref-chromeauth.$n (push is yours; users install this tag)"
+}
+echo "delta: $here (upstream $GRAFANA_REF)"
+if [ "$latest" = "$GRAFANA_REF" ]; then
+  echo "upstream: latest tag $latest — pin current"
+  (( tag )) && create_tag "$GRAFANA_REF"
+  exit 0
+fi
+if ! src=$(compose_prepare "$latest"); then
+  echo "BUMP_CONFLICT: $GRAFANA_REF -> $latest — rebase mcp-grafana.patch, then rerun"
+  exit 3
+fi
+deps=$(git -C "$src" diff --stat "$GRAFANA_REF" "$latest" -- go.mod go.sum | tail -1)
+echo "BUMP_OK: $GRAFANA_REF -> $latest applies${deps:+ [$deps]}"
+if [ -n "$deps" ]; then
+  echo "deps changed in this bump — security-relevant; trivy the composed tree before tagging"
+fi
+if (( full )); then
+  ( cd "$src" && CGO_ENABLED=0 go build ./... && go test ./... ) || {
+    echo "BUMP_UNSAFE: $latest builds/tests badly with the patch — do not bump"
+    exit 4
+  }
+  echo "build + tests pass on $latest"
+fi
+if (( bump )); then
+  trap 'rm -f "$DELTA_ROOT/UPSTREAM.tmp"' EXIT
+  sed "s/^GRAFANA_REF=.*/GRAFANA_REF=$latest/" "$DELTA_ROOT/UPSTREAM" > "$DELTA_ROOT/UPSTREAM.tmp"
+  mv "$DELTA_ROOT/UPSTREAM.tmp" "$DELTA_ROOT/UPSTREAM"
+  git -C "$DELTA_ROOT" add UPSTREAM
+  git -C "$DELTA_ROOT" commit -q -m "upstream: bump to $latest"
+  echo "bumped to $latest (local commit; rebuild with bin/mcp-grafana-build)"
+fi
+if (( tag )); then create_tag "$latest"; fi
+if (( bump || tag )); then exit 0; fi
+exit 10

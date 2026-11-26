@@ -1,0 +1,16 @@
+# shellcheck shell=bash
+
+# release_asset <os> <arch> -> release asset name, nonzero when unsupported
+release_asset() {
+  local os arch
+  case "$1" in
+    linux|darwin) os="$1" ;;
+    *) return 1 ;;
+  esac
+  case "$2" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) return 1 ;;
+  esac
+  printf 'mcp-grafana-chromeauth_%s_%s\n' "$os" "$arch"
+}

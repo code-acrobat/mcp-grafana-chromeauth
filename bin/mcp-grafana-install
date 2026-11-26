@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Install a released binary for this platform and verify its sha256. Usage: mcp-grafana-install [tag]
+set -euo pipefail
+REPO="${MCP_GRAFANA_RELEASE_REPO:-code-acrobat/mcp-grafana-chromeauth}"
+VER="${1:-latest}"
+. "$(dirname -- "${BASH_SOURCE[0]}")/../lib/platform"
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ASSET=$(release_asset "$OS" "$(uname -m)") || { echo "unsupported platform: $OS/$(uname -m)" >&2; exit 1; }
+URL="https://github.com/$REPO/releases/latest/download"
+[ "$VER" = latest ] || URL="https://github.com/$REPO/releases/download/$VER"
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+curl -fsSL "$URL/$ASSET" -o "$TMP/$ASSET"
+curl -fsSL "$URL/sha256sums.txt" -o "$TMP/sha256sums.txt"
+WANT=$(awk -v a="$ASSET" '$2==a {print $1}' "$TMP/sha256sums.txt")
+[ -n "$WANT" ] || { echo "no checksum for $ASSET at $URL" >&2; exit 1; }
+GOT=$(sha256sum "$TMP/$ASSET" 2>/dev/null | awk '{print $1}')
+[ -n "$GOT" ] || GOT=$(shasum -a 256 "$TMP/$ASSET" | awk '{print $1}')
+[ "$GOT" = "$WANT" ] || { echo "checksum mismatch for $ASSET (want $WANT, got $GOT)" >&2; exit 1; }
+OUT="${MCP_GRAFANA_BIN:-$HOME/.local/bin/mcp-grafana-chromeauth}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/mcp-grafana-chromeauth"
+mkdir -p "$(dirname "$OUT")" "$STATE"
+install -m755 "$TMP/$ASSET" "$OUT"
+printf 'release=%s\nasset=%s\ninstalled=%s\n' "$VER" "$ASSET" "$(date -Iseconds)" > "$STATE/version"
+echo "installed $OUT ($VER, $ASSET)"

@@ -1,0 +1,10 @@
+mcp-grafana-chromeauth
+Copyright 2026 Joerg Meltzer
+
+This product contains modified files from grafana/mcp-grafana,
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Modified files: cmd/mcp-grafana/main.go, mcpgrafana.go, go.mod, go.sum.
+Added files: chromeauth/, bin/, docs/.
+
+The upstream project is at https://github.com/grafana/mcp-grafana.

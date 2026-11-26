@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: shell syntax
+        run: for f in bin/* lib/*; do bash -n "$f"; done
+      - name: script tests
+        run: tests/run.sh
+      - name: build and test the pinned compose
+        run: |
+          . ./UPSTREAM
+          . ./lib/compose
+          src=$(compose_prepare "$GRAFANA_REF")
+          ( cd "$src" && CGO_ENABLED=0 go build ./... && go test ./... )

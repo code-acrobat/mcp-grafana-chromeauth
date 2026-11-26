@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Compose UPSTREAM_REF + mcp-grafana.patch in the build cache and install the binary.
+set -euo pipefail
+DELTA_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$DELTA_ROOT/UPSTREAM"
+. "$DELTA_ROOT/lib/compose"
+OUT="${MCP_GRAFANA_BIN:-$HOME/.local/bin/mcp-grafana-chromeauth}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/mcp-grafana-chromeauth"
+
+if ! src=$(compose_prepare "$GRAFANA_REF"); then
+  echo "build: patch does not apply to $GRAFANA_REF — rebase mcp-grafana.patch" >&2
+  exit 1
+fi
+(cd "$src" && CGO_ENABLED=0 go build -o "$OUT" ./cmd/mcp-grafana)
+mkdir -p "$STATE"
+delta=$(git -C "$DELTA_ROOT" describe --tags --always --dirty 2>/dev/null || echo unknown)
+printf 'upstream=%s\ndelta=%s\nbuilt=%s\n' "$GRAFANA_REF" "$delta" "$(date -Iseconds)" > "$STATE/version"
+echo "built $OUT from $GRAFANA_UPSTREAM@$GRAFANA_REF + $delta"

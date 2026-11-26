@@ -1,0 +1,2369 @@
+From 1d072b296539e174b4ab7030df09608c63f0aef0 Mon Sep 17 00:00:00 2001
+From: Joerg Meltzer <noreply@example.com>
+Date: Thu, 26 Nov 2026 20:05:10 +0100
+Subject: [PATCH] chromeauth: add browser SSO login
+
+---
+ chromeauth/cachepath_test.go  |  25 ++
+ chromeauth/chromeauth.go      | 770 ++++++++++++++++++++++++++++++++++
+ chromeauth/chromeauth_test.go | 653 ++++++++++++++++++++++++++++
+ chromeauth/keeper.go          | 270 ++++++++++++
+ chromeauth/keeper_test.go     | 298 +++++++++++++
+ cmd/mcp-grafana/main.go       |  59 +++
+ go.mod                        |   3 +
+ go.sum                        |   6 +
+ mcpgrafana.go                 |  70 ++++
+ 9 files changed, 2154 insertions(+)
+ create mode 100644 chromeauth/cachepath_test.go
+ create mode 100644 chromeauth/chromeauth.go
+ create mode 100644 chromeauth/chromeauth_test.go
+ create mode 100644 chromeauth/keeper.go
+ create mode 100644 chromeauth/keeper_test.go
+
+diff --git a/chromeauth/cachepath_test.go b/chromeauth/cachepath_test.go
+new file mode 100644
+index 0000000..eb7c97a
+--- /dev/null
++++ b/chromeauth/cachepath_test.go
+@@ -0,0 +1,25 @@
++package chromeauth
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestCacheFilename(t *testing.T) {
++	cases := []struct{ url, want string }{
++		{"https://grafana.internal.example.com", "session-grafana.internal.example.com.json"},
++		{"https://grafana.prod.example.com", "session-grafana.prod.example.com.json"},
++		{"https://grafana.prod.example.com/", "session-grafana.prod.example.com.json"},
++		{"http://localhost:3000", "session-localhost-3000.json"},
++		{"https://grafana.example.com:8080", "session-grafana.example.com-8080.json"},
++	}
++	for _, c := range cases {
++		got := cacheFilename(c.url)
++		if got != c.want {
++			t.Errorf("cacheFilename(%q) = %q, want %q", c.url, got, c.want)
++		}
++		if strings.Contains(got, "/") || strings.Contains(got, ":") {
++			t.Errorf("cacheFilename(%q) contains unsafe chars: %q", c.url, got)
++		}
++	}
++}
+diff --git a/chromeauth/chromeauth.go b/chromeauth/chromeauth.go
+new file mode 100644
+index 0000000..becde53
+--- /dev/null
++++ b/chromeauth/chromeauth.go
+@@ -0,0 +1,770 @@
++// Package chromeauth provides Grafana authentication via a browser-based SSO flow.
++//
++// It launches a Chromium browser using Playwright, navigates to the Grafana login
++// page, waits for the user to complete SSO authentication, then extracts the
++// grafana_session cookie. The session is cached to disk so subsequent runs skip
++// the browser step until the session expires.
++package chromeauth
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/mxschmitt/playwright-go"
++)
++
++const (
++	// sessionCookieName is the Grafana session cookie name.
++	sessionCookieName = "grafana_session"
++
++	// loginTimeout is the maximum time allowed for the user to complete login.
++	loginTimeout = 5 * time.Minute
++
++	// sessionCheckInterval is how often to poll for successful login.
++	sessionCheckInterval = 500 * time.Millisecond
++
++	// defaultCacheTTL is how long a cached session is considered valid.
++	// Grafana's default session lifetime is 24 hours, so we use a conservative 23h.
++	defaultCacheTTL = 23 * time.Hour
++)
++
++// loginMu serializes browser logins so concurrent first requests share one window.
++var loginMu sync.Mutex
++
++// CachedSession is the structure persisted to disk.
++type CachedSession struct {
++	// GrafanaURL is the Grafana instance this session belongs to.
++	GrafanaURL string `json:"grafana_url"`
++	// SessionCookie is the value of the grafana_session cookie.
++	SessionCookie string `json:"session_cookie"`
++	// ExtraSessionCookies are additional session-related cookies (e.g. grafana_session_expiry).
++	ExtraSessionCookies []SessionCookie `json:"extra_session_cookies,omitempty"`
++	// CachedAt is when the session was obtained.
++	CachedAt time.Time `json:"cached_at"`
++	// ExpiresAt is when this cached entry should be considered stale.
++	ExpiresAt time.Time `json:"expires_at"`
++	// UpdatedBy identifies which component last wrote this cache file.
++	// Known values: "login" (browser SSO) and "mcp-server" (in-request rotation).
++	UpdatedBy string `json:"updated_by,omitempty"`
++}
++
++// SessionCookie holds a name/value pair for an HTTP cookie.
++type SessionCookie struct {
++	Name  string `json:"name"`
++	Value string `json:"value"`
++}
++
++// IsValid returns true if the session has not yet expired.
++func (s *CachedSession) IsValid() bool {
++	return time.Now().Before(s.ExpiresAt)
++}
++
++// DefaultCachePath returns the default path for the session cache file for
++// the given Grafana URL. Each Grafana instance gets its own file so that
++// sessions for dev and prod (or any other pair of servers) can coexist.
++//
++// The filename is derived from the URL's hostname (and port, if non-standard):
++//
++//	~/.config/mcp-grafana/session-grafana.example.com.json
++//
++// If the URL cannot be parsed, a short SHA-256 prefix of the raw URL string
++// is used as the disambiguator. The directory follows $XDG_CONFIG_HOME,
++// falling back to ~/.config/mcp-grafana/.
++func DefaultCachePath(grafanaURL string) string {
++	configDir := os.Getenv("XDG_CONFIG_HOME")
++	if configDir == "" {
++		home, err := os.UserHomeDir()
++		if err != nil {
++			return filepath.Join(".", ".mcp-grafana-session.json")
++		}
++		configDir = filepath.Join(home, ".config")
++	}
++	return filepath.Join(configDir, "mcp-grafana", cacheFilename(grafanaURL))
++}
++
++// cacheFilename returns a safe filename for the session cache of a given URL.
++func cacheFilename(grafanaURL string) string {
++	u, err := url.Parse(strings.TrimRight(grafanaURL, "/"))
++	if err == nil && u.Hostname() != "" {
++		host := u.Hostname()
++		if u.Port() != "" {
++			host += "-" + u.Port()
++		}
++		// Replace any characters that are not safe in filenames.
++		safe := strings.NewReplacer(":", "-", "/", "-").Replace(host)
++		return "session-" + safe + ".json"
++	}
++	// Fallback: use a short hash of the raw URL.
++	h := sha256.Sum256([]byte(grafanaURL))
++	return fmt.Sprintf("session-%x.json", h[:6])
++}
++
++// LoadCachedSession reads a previously saved session from disk.
++// Returns nil (without error) if the file does not exist or the session is expired.
++func LoadCachedSession(cachePath, grafanaURL string) (*CachedSession, error) {
++	session, err := LoadCachedSessionIgnoreExpiry(cachePath, grafanaURL)
++	if err != nil || session == nil {
++		return nil, err
++	}
++	if !session.IsValid() {
++		slog.Debug("Cached session has expired", "expired_at", session.ExpiresAt)
++		return nil, nil
++	}
++	return session, nil
++}
++
++// LoadCachedSessionIgnoreExpiry reads a previously saved session from disk without
++// checking whether it has expired. Use this when the caller intends to attempt the
++// request anyway — for example, the lazy transport relies on Grafana's
++// 401+session.token.rotate response to obtain a fresh cookie even after expires_at.
++func LoadCachedSessionIgnoreExpiry(cachePath, grafanaURL string) (*CachedSession, error) {
++	data, err := os.ReadFile(cachePath)
++	if os.IsNotExist(err) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, fmt.Errorf("reading session cache %s: %w", cachePath, err)
++	}
++
++	var session CachedSession
++	if err := json.Unmarshal(data, &session); err != nil {
++		// Corrupt cache – treat as missing
++		slog.Warn("Could not parse session cache, ignoring", "path", cachePath, "error", err)
++		return nil, nil
++	}
++
++	// Validate the session belongs to the same Grafana instance
++	if session.GrafanaURL != strings.TrimRight(grafanaURL, "/") {
++		slog.Debug("Session cache is for a different Grafana URL, ignoring",
++			"cached_url", session.GrafanaURL, "current_url", grafanaURL)
++		return nil, nil
++	}
++
++	slog.Debug("Using cached Grafana session", "expires_at", session.ExpiresAt)
++	return &session, nil
++}
++
++// SaveSession persists a session to disk.
++func SaveSession(cachePath string, session *CachedSession) error {
++	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
++		return fmt.Errorf("creating cache directory: %w", err)
++	}
++	data, err := json.MarshalIndent(session, "", "  ")
++	if err != nil {
++		return fmt.Errorf("marshalling session: %w", err)
++	}
++	// Write atomically via a temp file
++	tmp := cachePath + ".tmp"
++	if err := os.WriteFile(tmp, data, 0o600); err != nil {
++		return fmt.Errorf("writing session cache: %w", err)
++	}
++	return os.Rename(tmp, cachePath)
++}
++
++// LoginOptions configures the browser-based login flow.
++type LoginOptions struct {
++	// GrafanaURL is the base URL of the Grafana instance (required).
++	GrafanaURL string
++
++	// CachePath is where the session will be persisted.
++	// Defaults to DefaultCachePath().
++	CachePath string
++
++	// SessionTTL overrides how long the cached session is considered valid.
++	// Defaults to defaultCacheTTL (23 hours).
++	SessionTTL time.Duration
++
++	// Headless controls whether the browser runs without a visible window.
++	// Set to false (visible) so the user can complete SSO in their IdP.
++	// Defaults to false (visible browser).
++	Headless bool
++
++	// BrowserChannel allows specifying a browser channel, e.g. "chrome", "msedge".
++	// Defaults to Chromium (bundled by Playwright).
++	BrowserChannel string
++}
++
++// Login opens a browser, navigates to the Grafana login page, waits for the
++// user to complete SSO authentication, extracts the grafana_session cookie, and
++// caches it to disk.
++//
++// If a valid cached session already exists it is returned immediately without
++// launching a browser.
++func Login(opts LoginOptions) (*CachedSession, error) {
++	if opts.GrafanaURL == "" {
++		return nil, fmt.Errorf("GrafanaURL must not be empty")
++	}
++	if opts.CachePath == "" {
++		opts.CachePath = DefaultCachePath(opts.GrafanaURL)
++	}
++	if opts.SessionTTL == 0 {
++		opts.SessionTTL = defaultCacheTTL
++	}
++
++	grafanaURL := strings.TrimRight(opts.GrafanaURL, "/")
++
++	// One browser at a time: each client has its own transport.
++	loginMu.Lock()
++	defer loginMu.Unlock()
++
++	// Check cache first
++	cached, err := LoadCachedSession(opts.CachePath, grafanaURL)
++	if err != nil {
++		slog.Warn("Could not load cached session", "error", err)
++	}
++	if cached != nil {
++		return cached, nil
++	}
++
++	slog.Info("No valid cached session found, launching browser for SSO login",
++		"url", grafanaURL)
++
++	// Install browsers if not already present (no-op if already installed)
++	if err := playwright.Install(&playwright.RunOptions{
++		Browsers: []string{"chromium"},
++		Verbose:  false,
++		Stdout:   os.Stderr,
++		Stderr:   os.Stderr,
++	}); err != nil {
++		return nil, fmt.Errorf("installing Playwright browsers: %w", err)
++	}
++
++	pw, err := playwright.Run()
++	if err != nil {
++		return nil, fmt.Errorf("starting Playwright: %w", err)
++	}
++	defer func() {
++		if stopErr := pw.Stop(); stopErr != nil {
++			slog.Warn("Failed to stop Playwright", "error", stopErr)
++		}
++	}()
++
++	// Persistent profile keeps IdP SSO cookies so re-logins auto-complete like a browser session.
++	profileDir := filepath.Join(filepath.Dir(opts.CachePath), "browser-profile")
++	if err := os.MkdirAll(profileDir, 0o700); err != nil {
++		return nil, fmt.Errorf("creating browser profile dir: %w", err)
++	}
++
++	persistOpts := playwright.BrowserTypeLaunchPersistentContextOptions{
++		Headless: playwright.Bool(opts.Headless),
++	}
++	if opts.BrowserChannel != "" {
++		persistOpts.Channel = playwright.String(opts.BrowserChannel)
++	}
++
++	// A crashed exit made Chromium restore old tabs seconds after launch; flag the profile clean so the window starts empty.
++	markProfileClean(profileDir)
++
++	context, err := pw.Chromium.LaunchPersistentContext(profileDir, persistOpts)
++	if err != nil {
++		return nil, fmt.Errorf("launching browser: %w", err)
++	}
++
++	page, err := context.NewPage()
++	if err != nil {
++		return nil, fmt.Errorf("creating new page: %w", err)
++	}
++
++	session, err := mintSession(context, page, grafanaURL, opts.SessionTTL, opts.Headless, "login")
++	if err != nil {
++		return nil, err
++	}
++
++	if saveErr := SaveSession(opts.CachePath, session); saveErr != nil {
++		slog.Warn("Could not save session to cache", "error", saveErr)
++	} else {
++		slog.Info("Session cached", "path", opts.CachePath, "expires_at", session.ExpiresAt)
++	}
++
++	return session, nil
++}
++
++// markProfileClean flags the profile's last exit as clean so Chromium skips its tab restore, which runs seconds after launch and would defeat any startup page cleanup.
++func markProfileClean(profileDir string) {
++	path := filepath.Join(profileDir, "Default", "Preferences")
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return // fresh profile: nothing to patch
++	}
++	var prefs map[string]any
++	if err := json.Unmarshal(data, &prefs); err != nil {
++		slog.Warn("Could not parse browser profile Preferences", "path", path, "error", err)
++		return
++	}
++	prof, _ := prefs["profile"].(map[string]any)
++	if prof == nil {
++		prof = map[string]any{}
++	}
++	prof["exit_type"] = "Normal"
++	prof["exited_cleanly"] = true
++	prefs["profile"] = prof
++	out, err := json.Marshal(prefs)
++	if err != nil {
++		return
++	}
++	if err := os.WriteFile(path, out, 0o600); err != nil {
++		slog.Warn("Could not write browser profile Preferences", "path", path, "error", err)
++	}
++}
++
++// isFatalBrowserErr reports whether a mint error means the browser or page handle is gone — retrying through it can never succeed.
++func isFatalBrowserErr(err error) bool {
++	return err != nil && strings.Contains(strings.ToLower(err.Error()), "target closed")
++}
++
++// mintSession drives the SSO flow inside an already-running browser context: it clears stale Grafana cookies, enters the SSO route, waits for Grafana to set a session cookie, and returns the harvested session without persisting it.
++func mintSession(context playwright.BrowserContext, page playwright.Page, grafanaURL string, ttl time.Duration, headless bool, updatedBy string) (*CachedSession, error) {
++	// SSO-only Grafana: /login just waits for a click, so enter the SSO flow directly.
++	loginURL := grafanaURL + "/login/generic_oauth"
++	grafanaHost := strings.TrimPrefix(strings.TrimPrefix(grafanaURL, "https://"), "http://")
++	// A leftover grafana_session cookie in the persistent profile fakes a successful login while the browser sits on /login; drop stale Grafana-domain cookies (IdP cookies on other domains survive).
++	if err := context.ClearCookies(playwright.BrowserContextClearCookiesOptions{
++		Domain: regexp.MustCompile(regexp.QuoteMeta(grafanaHost) + "$"),
++	}); err != nil {
++		return nil, fmt.Errorf("clearing stale Grafana cookies: %w", err)
++	}
++	slog.Info("Navigating to Grafana SSO entry point", "url", loginURL)
++	if headless {
++		fmt.Fprintln(os.Stderr, "[mcp-grafana] Headless SSO login in progress; no browser window will open")
++	} else {
++		fmt.Fprintf(os.Stderr, "\n[mcp-grafana] Opening browser for SSO login at: %s\n", loginURL)
++		fmt.Fprintln(os.Stderr, "[mcp-grafana] Please complete login in the browser window. Waiting up to 5 minutes...")
++	}
++
++	if _, err := page.Goto(loginURL, playwright.PageGotoOptions{
++		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
++	}); err != nil {
++		return nil, fmt.Errorf("navigating to login URL: %w", err)
++	}
++
++	// Poll until we detect a grafana_session cookie on the Grafana domain,
++	// which indicates the user has successfully authenticated.
++	deadline := time.Now().Add(loginTimeout)
++	var sessionCookieValue string
++	var extraCookies []SessionCookie
++
++	pollCount := 0
++	lastURL := loginURL
++	for time.Now().Before(deadline) {
++		time.Sleep(sessionCheckInterval)
++		pollCount++
++		if pollCount%10 == 1 {
++			lastURL = redactURL(page.URL())
++			slog.Info("Waiting for SSO login", "poll", pollCount, "current_url", lastURL)
++		}
++
++		cookies, err := context.Cookies()
++		if err != nil {
++			slog.Debug("Error reading cookies", "error", err)
++			continue
++		}
++
++		for _, c := range cookies {
++			if c.Name == sessionCookieName && c.Value != "" {
++				sessionCookieValue = c.Value
++			}
++		}
++
++		if sessionCookieValue != "" {
++			// Keep every other grafana-domain cookie; the hyphenated "grafana-session" decoy (401s) must ride along, not become the primary.
++			extraCookies = extraCookies[:0]
++			for _, c := range cookies {
++				if c.Name != sessionCookieName && c.Value != "" &&
++					(isCookieRelevant(c.Name) || strings.HasSuffix(c.Domain, grafanaHost)) {
++					extraCookies = append(extraCookies, SessionCookie{Name: c.Name, Value: c.Value})
++				}
++			}
++
++			// Verify we landed on an authenticated Grafana page: under the Grafana URL but past the /login screen, and not still on the IdP.
++			currentURL := page.URL()
++			if loginSucceeded(currentURL, grafanaURL) {
++				slog.Info("SSO login successful, session cookie obtained")
++				break
++			}
++			// Have cookie but still on IdP – keep waiting for final redirect
++			sessionCookieValue = ""
++		}
++	}
++
++	if sessionCookieValue == "" {
++		return nil, fmt.Errorf("timed out waiting for Grafana SSO login after %s (last browser URL: %s; run with CHROMEAUTH_HEADED=1 if the IdP requires interaction)", loginTimeout, lastURL)
++	}
++
++	now := time.Now()
++	return &CachedSession{
++		GrafanaURL:          grafanaURL,
++		SessionCookie:       sessionCookieValue,
++		ExtraSessionCookies: extraCookies,
++		CachedAt:            now,
++		ExpiresAt:           sessionExpiresAt(extraCookies, now, ttl),
++		UpdatedBy:           updatedBy,
++	}, nil
++}
++
++// sessionExpiresAt determines when the session should be considered stale.
++// It prefers the grafana_session_expiry cookie value (a Unix timestamp set by
++// Grafana itself), subtracting a 30-second safety margin. If the cookie is
++// absent or unparseable, it falls back to now+fallbackTTL.
++//
++// # Rolling sessions and short token_rotation_interval_minutes
++//
++// Grafana's token_rotation_interval_minutes setting (default 10 minutes)
++// controls how often the session cookie is rotated, NOT the absolute session
++// lifetime. Past it, Grafana answers with a bare 401 and only
++// POST /api/user/auth-tokens/rotate issues a new grafana_session cookie and
++// grafana_session_expiry; cookieTransport calls it and persists the result.
++// A token stays rotatable until login_maximum_inactive_lifetime; a 401 past
++// that window means the session is dead and must be minted again.
++func sessionExpiresAt(cookies []SessionCookie, now time.Time, fallbackTTL time.Duration) time.Time {
++	const safetyMargin = 30 * time.Second
++	for _, c := range cookies {
++		if c.Name == "grafana_session_expiry" {
++			ts, err := strconv.ParseInt(c.Value, 10, 64)
++			if err == nil && ts > 0 {
++				expiry := time.Unix(ts, 0).Add(-safetyMargin)
++				if expiry.After(now) {
++					slog.Debug("Using grafana_session_expiry for cache TTL", "expiry", expiry)
++					return expiry
++				}
++			}
++		}
++	}
++	return now.Add(fallbackTTL)
++}
++
++// isCookieRelevant returns true for Grafana session-related cookie names worth preserving.
++func isCookieRelevant(name string) bool {
++	relevant := []string{
++		"grafana_session_expiry",
++		"grafana_remember",
++	}
++	for _, r := range relevant {
++		if name == r {
++			return true
++		}
++	}
++	return false
++}
++
++// loginSucceeded reports whether the browser is past the login screen: under the Grafana URL but not sitting on /login (a stale cookie there must not count as success).
++func loginSucceeded(currentURL, grafanaURL string) bool {
++	return strings.HasPrefix(currentURL, grafanaURL) && !strings.HasSuffix(currentURL, "/login")
++}
++
++// redactURL strips the query string: OAuth redirects carry code/state parameters that must not reach logs or error messages.
++func redactURL(rawURL string) string {
++	if i := strings.IndexAny(rawURL, "?#"); i >= 0 {
++		rawURL = rawURL[:i]
++	}
++	if u, err := url.Parse(rawURL); err == nil {
++		return u.Scheme + "://" + u.Host + u.Path
++	}
++	return rawURL
++}
++
++// NewCookieTransport wraps an existing http.RoundTripper and injects the
++// Grafana session cookies into every outgoing request. It also transparently
++// handles Grafana's rolling session rotation: when Grafana responds with a
++// new grafana_session cookie (even on a 401 with messageId "session.token.rotate"),
++// the transport updates the in-memory session and re-persists it to disk so
++// subsequent requests use the fresh token.
++//
++// updatedBy is recorded in the cache file to identify which component last
++// wrote it (e.g. "mcp-server").
++func NewCookieTransport(base http.RoundTripper, session *CachedSession, cachePath string, updatedBy string) http.RoundTripper {
++	if base == nil {
++		base = http.DefaultTransport
++	}
++	gu := ""
++	if session != nil {
++		gu = session.GrafanaURL
++	}
++	return &cookieTransport{base: base, session: session, cachePath: cachePath, updatedBy: updatedBy, grafanaURL: gu}
++}
++
++// loginFn is swapped in tests to assert no browser login happens.
++var loginFn = Login
++
++// NewLazyCookieTransport returns a transport that defers the browser SSO login
++// until the first actual HTTP request is made. A cached session on disk is used
++// immediately, even past its rotation hint; the browser is only opened when no
++// cached session is found. This avoids triggering an SSO prompt at MCP server
++// startup when no Grafana tool has been invoked yet.
++func NewLazyCookieTransport(base http.RoundTripper, opts LoginOptions) http.RoundTripper {
++	if base == nil {
++		base = http.DefaultTransport
++	}
++	return &cookieTransport{base: base, loginOpts: &opts, updatedBy: "mcp-server", grafanaURL: opts.GrafanaURL}
++}
++
++type cookieTransport struct {
++	base      http.RoundTripper
++	mu        sync.Mutex
++	rotateMu  sync.Mutex // serialises rotate-endpoint calls so concurrent 401s rotate once
++	session   *CachedSession
++	cachePath string
++	updatedBy string
++	// instance URL, needed to load the cache while session is still nil
++	grafanaURL string
++	// loginOpts: lazy-initialisation options, consumed (cleared) on the first RoundTrip.
++	loginOpts *LoginOptions
++}
++
++func (t *cookieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	cloned := req.Clone(req.Context())
++
++	// Lazy initialisation: if constructed via NewLazyCookieTransport the session
++	// is resolved here on the first actual request rather than at startup.
++	t.mu.Lock()
++	if t.loginOpts != nil {
++		opts := *t.loginOpts
++		t.loginOpts = nil // clear so subsequent calls skip this block
++		t.mu.Unlock()
++		slog.Debug("Lazy chrome auth: resolving session on first request")
++		// expires_at is only the rotation hint; a stale cookie still works, so never launch a browser for it
++		cp := opts.CachePath
++		if cp == "" {
++			cp = DefaultCachePath(opts.GrafanaURL)
++		}
++		session, err := LoadCachedSessionIgnoreExpiry(cp, strings.TrimRight(opts.GrafanaURL, "/"))
++		if session == nil {
++			session, err = loginFn(opts)
++		}
++		t.mu.Lock()
++		if t.grafanaURL == "" {
++			t.grafanaURL = opts.GrafanaURL
++		}
++		if t.cachePath == "" {
++			t.cachePath = opts.CachePath
++			if t.cachePath == "" {
++				t.cachePath = DefaultCachePath(opts.GrafanaURL)
++			}
++		}
++		if err == nil {
++			t.session = session
++		}
++		t.mu.Unlock()
++		if err != nil {
++			return nil, fmt.Errorf("chrome auth lazy login failed: %w", err)
++		}
++	} else {
++		t.mu.Unlock()
++	}
++
++	// Re-read the cache before each request: rotations/mints from another process get adopted without a server restart, even while session is still nil.
++	t.mu.Lock()
++	if t.cachePath != "" {
++		if fresh, err := LoadCachedSessionIgnoreExpiry(t.cachePath, t.grafanaURL); err == nil && fresh != nil {
++			if t.session == nil || fresh.SessionCookie != t.session.SessionCookie {
++				slog.Debug("Reloaded session from cache", "cookie_prefix", fresh.SessionCookie[:min(8, len(fresh.SessionCookie))])
++				t.session = fresh
++			}
++		}
++	}
++	s := t.session
++	t.mu.Unlock()
++	if s == nil {
++		// fast-fail instead of the historical nil-pointer panic; a later call can pick up a session minted elsewhere
++		return nil, fmt.Errorf("no Grafana SSO session for %s yet — complete a headed login (CHROMEAUTH_HEADED=1)", t.grafanaURL)
++	}
++
++	addCookie(cloned, sessionCookieName, s.SessionCookie)
++	for _, c := range s.ExtraSessionCookies {
++		addCookie(cloned, c.Name, c.Value)
++	}
++
++	resp, err := t.base.RoundTrip(cloned)
++	if err != nil {
++		return resp, err
++	}
++
++	// Grafana 10+ answers a rotation-due token with a bare 401 session.token.rotate; the client must call the rotate endpoint.
++	if resp.StatusCode == http.StatusUnauthorized && extractSetCookie(resp, sessionCookieName) == "" && t.rotateOnce(req.Context(), s) {
++		if retryResp := t.retry(req); retryResp != nil {
++			resp.Body.Close()
++			return retryResp, nil
++		}
++	}
++
++	// Rotation check: the hyphenated "grafana-session" decoy is tracked under its own name, never merged into the primary.
++	if newVal := extractSetCookie(resp, sessionCookieName); newVal != "" && newVal != s.SessionCookie {
++		t.mu.Lock()
++		t.session.SessionCookie = newVal
++		if expiry := extractSetCookie(resp, "grafana_session_expiry"); expiry != "" {
++			setExtraCookie(t.session, "grafana_session_expiry", expiry)
++		}
++		t.session.ExpiresAt = sessionExpiresAt(t.session.ExtraSessionCookies, time.Now(), 10*time.Minute)
++		t.session.UpdatedBy = t.updatedBy
++		updated := t.session
++		t.mu.Unlock()
++
++		slog.Info("Grafana session rotated, updating cached session")
++		if t.cachePath != "" {
++			if saveErr := SaveSession(t.cachePath, updated); saveErr != nil {
++				slog.Warn("Failed to persist rotated session", "error", saveErr)
++			}
++		}
++
++		// ponytail: single retry only; if Grafana ever 401-rotates twice per call, loop here instead
++		if resp.StatusCode == http.StatusUnauthorized {
++			if retryResp := t.retry(req); retryResp != nil {
++				resp.Body.Close()
++				return retryResp, nil
++			}
++		}
++	} else if decoy := extractSetCookie(resp, "grafana-session"); decoy != "" {
++		t.mu.Lock()
++		changed := setExtraCookie(t.session, "grafana-session", decoy)
++		updated := t.session
++		t.mu.Unlock()
++		if changed && t.cachePath != "" {
++			if saveErr := SaveSession(t.cachePath, updated); saveErr != nil {
++				slog.Warn("Failed to persist decoy cookie", "error", saveErr)
++			}
++		}
++	}
++
++	// A surviving 401 means the session is dead: fresh-process logins cannot mint (headless stalls at the IdP), so keep the cache; a later login can rewrite it.
++	if resp.StatusCode == http.StatusUnauthorized {
++		slog.Warn("Session rejected; mint a new session with CHROMEAUTH_HEADED=1")
++	}
++
++	return resp, nil
++}
++
++// rotateOnce rotates via the endpoint unless a concurrent request already replaced s; true if t.session now differs from s.
++func (t *cookieTransport) rotateOnce(ctx context.Context, s *CachedSession) bool {
++	t.rotateMu.Lock()
++	defer t.rotateMu.Unlock()
++	t.mu.Lock()
++	cur := t.session
++	t.mu.Unlock()
++	if cur.SessionCookie != s.SessionCookie {
++		return true
++	}
++	rotated := rotateSession(ctx, t.base.RoundTrip, t.grafanaURL, s, t.updatedBy)
++	if rotated == nil {
++		return false
++	}
++	t.mu.Lock()
++	t.session = rotated
++	t.mu.Unlock()
++	slog.Info("Grafana session rotated via rotate endpoint", "expires_at", rotated.ExpiresAt)
++	if t.cachePath != "" {
++		if saveErr := SaveSession(t.cachePath, rotated); saveErr != nil {
++			slog.Warn("Failed to persist rotated session", "error", saveErr)
++		}
++	}
++	return true
++}
++
++// retry re-sends req with the current session cookies; nil if the body cannot be replayed or the request fails.
++func (t *cookieTransport) retry(req *http.Request) *http.Response {
++	t.mu.Lock()
++	s := t.session
++	t.mu.Unlock()
++	retry := req.Clone(req.Context())
++	if req.Body != nil && req.Body != http.NoBody {
++		if req.GetBody == nil {
++			return nil
++		}
++		body, err := req.GetBody()
++		if err != nil {
++			return nil
++		}
++		retry.Body = body
++	}
++	retry.Header.Del("Cookie")
++	addCookie(retry, sessionCookieName, s.SessionCookie)
++	for _, c := range s.ExtraSessionCookies {
++		addCookie(retry, c.Name, c.Value)
++	}
++	resp, err := t.base.RoundTrip(retry)
++	if err != nil {
++		return nil
++	}
++	return resp
++}
++
++// rotateSession calls Grafana's POST /api/user/auth-tokens/rotate and returns a copy of s with the new cookies, or nil if no new token was issued.
++func rotateSession(ctx context.Context, do func(*http.Request) (*http.Response, error), grafanaURL string, s *CachedSession, updatedBy string) *CachedSession {
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(grafanaURL, "/")+"/api/user/auth-tokens/rotate", nil)
++	if err != nil {
++		return nil
++	}
++	addCookie(req, sessionCookieName, s.SessionCookie)
++	for _, c := range s.ExtraSessionCookies {
++		addCookie(req, c.Name, c.Value)
++	}
++	resp, err := do(req)
++	if err != nil {
++		slog.Warn("Session rotate request failed", "url", grafanaURL, "error", err)
++		return nil
++	}
++	_, _ = io.Copy(io.Discard, resp.Body)
++	resp.Body.Close()
++	newVal := extractSetCookie(resp, sessionCookieName)
++	if resp.StatusCode != http.StatusOK || newVal == "" || newVal == s.SessionCookie {
++		slog.Info("Session rotate did not issue a new token", "url", grafanaURL, "status", resp.StatusCode)
++		return nil
++	}
++	rotated := *s
++	rotated.ExtraSessionCookies = append([]SessionCookie(nil), s.ExtraSessionCookies...)
++	rotated.SessionCookie = newVal
++	if expiry := extractSetCookie(resp, "grafana_session_expiry"); expiry != "" {
++		setExtraCookie(&rotated, "grafana_session_expiry", expiry)
++	}
++	rotated.ExpiresAt = sessionExpiresAt(rotated.ExtraSessionCookies, time.Now(), 10*time.Minute)
++	rotated.UpdatedBy = updatedBy
++	return &rotated
++}
++
++// extractSetCookie returns the value of a named cookie from a response's
++// Set-Cookie headers, or empty string if not present.
++func extractSetCookie(resp *http.Response, name string) string {
++	for _, c := range resp.Cookies() {
++		if c.Name == name && c.Value != "" {
++			return c.Value
++		}
++	}
++	return ""
++}
++
++// setExtraCookie upserts a named extra cookie on the session, reporting whether the value changed.
++func setExtraCookie(s *CachedSession, name, value string) bool {
++	for i, c := range s.ExtraSessionCookies {
++		if c.Name == name {
++			if c.Value == value {
++				return false
++			}
++			s.ExtraSessionCookies[i].Value = value
++			return true
++		}
++	}
++	s.ExtraSessionCookies = append(s.ExtraSessionCookies, SessionCookie{Name: name, Value: value})
++	return true
++}
++
++// addCookie appends a cookie to the request without overwriting existing ones.
++func addCookie(req *http.Request, name, value string) {
++	existing := req.Header.Get("Cookie")
++	pair := name + "=" + value
++	if existing == "" {
++		req.Header.Set("Cookie", pair)
++	} else {
++		req.Header.Set("Cookie", existing+"; "+pair)
++	}
++}
+diff --git a/chromeauth/chromeauth_test.go b/chromeauth/chromeauth_test.go
+new file mode 100644
+index 0000000..39d8a0d
+--- /dev/null
++++ b/chromeauth/chromeauth_test.go
+@@ -0,0 +1,653 @@
++package chromeauth
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// fakeTransport is an http.RoundTripper controlled by the test.
++type fakeTransport struct {
++	fn func(*http.Request) *http.Response
++}
++
++func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	return f.fn(req), nil
++}
++
++// makeResponse builds a minimal *http.Response with optional Set-Cookie headers.
++func makeResponse(status int, cookies map[string]string) *http.Response {
++	rec := httptest.NewRecorder()
++	rec.WriteHeader(status)
++	for name, value := range cookies {
++		rec.Header().Add("Set-Cookie", fmt.Sprintf("%s=%s; Path=/", name, value))
++	}
++	resp := rec.Result()
++	// httptest.ResponseRecorder.Result() copies Trailer but not Set-Cookie into
++	// the Result's Header automatically — we need to set them explicitly.
++	for name, value := range cookies {
++		resp.Header.Add("Set-Cookie", fmt.Sprintf("%s=%s; Path=/", name, value))
++	}
++	return resp
++}
++
++// newTestSession returns a CachedSession pointing at a fake Grafana URL.
++func newTestSession(cookie string, expiryUnix int64) *CachedSession {
++	extra := []SessionCookie{}
++	if expiryUnix > 0 {
++		extra = append(extra, SessionCookie{
++			Name:  "grafana_session_expiry",
++			Value: strconv.FormatInt(expiryUnix, 10),
++		})
++	}
++	return &CachedSession{
++		GrafanaURL:          "https://grafana.example.com",
++		SessionCookie:       cookie,
++		ExtraSessionCookies: extra,
++		CachedAt:            time.Now(),
++		ExpiresAt:           time.Now().Add(10 * time.Minute),
++	}
++}
++
++// ---------- sessionExpiresAt ----------
++
++func TestSessionExpiresAt_UsesCookie(t *testing.T) {
++	future := time.Now().Add(5 * time.Minute)
++	cookies := []SessionCookie{{
++		Name:  "grafana_session_expiry",
++		Value: strconv.FormatInt(future.Unix(), 10),
++	}}
++	got := sessionExpiresAt(cookies, time.Now(), time.Hour)
++	// Should be ~future minus 30s safety margin
++	want := future.Add(-30 * time.Second)
++	if diff := got.Sub(want); diff < -time.Second || diff > time.Second {
++		t.Errorf("sessionExpiresAt = %v, want ~%v", got, want)
++	}
++}
++
++func TestSessionExpiresAt_FallsBackToTTL(t *testing.T) {
++	// No grafana_session_expiry cookie → fall back to now+TTL
++	now := time.Now()
++	got := sessionExpiresAt(nil, now, 23*time.Hour)
++	want := now.Add(23 * time.Hour)
++	if diff := got.Sub(want); diff < -time.Second || diff > time.Second {
++		t.Errorf("sessionExpiresAt = %v, want ~%v", got, want)
++	}
++}
++
++func TestSessionExpiresAt_IgnoresExpiredCookie(t *testing.T) {
++	// Cookie timestamp is in the past → fall back
++	past := time.Now().Add(-1 * time.Minute)
++	cookies := []SessionCookie{{
++		Name:  "grafana_session_expiry",
++		Value: strconv.FormatInt(past.Unix(), 10),
++	}}
++	now := time.Now()
++	got := sessionExpiresAt(cookies, now, time.Hour)
++	want := now.Add(time.Hour)
++	if diff := got.Sub(want); diff < -time.Second || diff > time.Second {
++		t.Errorf("sessionExpiresAt = %v, want ~%v (should have fallen back)", got, want)
++	}
++}
++
++// ---------- SaveSession / LoadCachedSession ----------
++
++func TestSaveAndLoadSession_RoundTrip(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "session.json")
++
++	session := newTestSession("abc123", time.Now().Add(10*time.Minute).Unix())
++	if err := SaveSession(path, session); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++
++	loaded, err := LoadCachedSession(path, "https://grafana.example.com")
++	if err != nil {
++		t.Fatalf("LoadCachedSession error: %v", err)
++	}
++	if loaded == nil {
++		t.Fatal("LoadCachedSession returned nil for valid session")
++	}
++	if loaded.SessionCookie != "abc123" {
++		t.Errorf("SessionCookie = %q, want %q", loaded.SessionCookie, "abc123")
++	}
++}
++
++func TestLoadCachedSession_ReturnsNilWhenExpired(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "session.json")
++
++	session := newTestSession("old", 0)
++	session.ExpiresAt = time.Now().Add(-1 * time.Minute) // already expired
++	if err := SaveSession(path, session); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++
++	loaded, err := LoadCachedSession(path, "https://grafana.example.com")
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if loaded != nil {
++		t.Error("expected nil for expired session, got non-nil")
++	}
++}
++
++func TestLoadCachedSessionIgnoreExpiry_ReturnsEvenWhenExpired(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "session.json")
++
++	session := newTestSession("old", 0)
++	session.ExpiresAt = time.Now().Add(-1 * time.Minute)
++	if err := SaveSession(path, session); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++
++	loaded, err := LoadCachedSessionIgnoreExpiry(path, "https://grafana.example.com")
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if loaded == nil {
++		t.Fatal("LoadCachedSessionIgnoreExpiry should return session even when expired")
++	}
++	if loaded.SessionCookie != "old" {
++		t.Errorf("SessionCookie = %q, want %q", loaded.SessionCookie, "old")
++	}
++}
++
++func TestLoadCachedSession_MissingFileReturnsNil(t *testing.T) {
++	loaded, err := LoadCachedSession("/nonexistent/session.json", "https://grafana.example.com")
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if loaded != nil {
++		t.Error("expected nil for missing file")
++	}
++}
++
++func TestLoadCachedSession_WrongURLReturnsNil(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "session.json")
++
++	session := newTestSession("abc123", time.Now().Add(10*time.Minute).Unix())
++	session.GrafanaURL = "https://grafana.other.com"
++	if err := SaveSession(path, session); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++
++	loaded, err := LoadCachedSession(path, "https://grafana.example.com")
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if loaded != nil {
++		t.Error("expected nil for mismatched URL")
++	}
++}
++
++// ---------- cookieTransport ----------
++
++func TestCookieTransport_DoesNotRotatePrimaryOnDecoy401(t *testing.T) {
++	// 401 + hyphenated Set-Cookie is the decoy: rides along as extra cookie, primary untouched, no retry.
++	var calls int
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		if req.URL.Path != "/api/user/auth-tokens/rotate" {
++			calls++
++		}
++		return makeResponse(401, map[string]string{"grafana-session": "decoy_cookie"})
++	}}
++
++	session := newTestSession("real_cookie", 0)
++	transport := NewCookieTransport(base, session, "", "test").(*cookieTransport)
++
++	req, _ := http.NewRequest("POST", "https://grafana.example.com/api/ds", strings.NewReader(`{"q":1}`))
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if resp.StatusCode != 401 {
++		t.Errorf("status = %d, want 401 (decoy must not trigger retry)", resp.StatusCode)
++	}
++	if calls != 1 {
++		t.Errorf("calls = %d, want 1 (no retry on decoy)", calls)
++	}
++	if transport.session.SessionCookie != "real_cookie" {
++		t.Errorf("primary cookie = %q, want %q", transport.session.SessionCookie, "real_cookie")
++	}
++	found := false
++	for _, c := range transport.session.ExtraSessionCookies {
++		if c.Name == "grafana-session" && c.Value == "decoy_cookie" {
++			found = true
++		}
++	}
++	if !found {
++		t.Errorf("decoy not tracked as extra cookie: %v", transport.session.ExtraSessionCookies)
++	}
++}
++
++func TestCookieTransport_RetriesAfterPrimaryRotate401(t *testing.T) {
++	// 401 + real grafana_session Set-Cookie; retry with the fresh cookie must succeed.
++	var calls int
++	var gotCookie string
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		calls++
++		if calls == 1 {
++			return makeResponse(401, map[string]string{"grafana_session": "rotated_cookie"})
++		}
++		gotCookie = req.Header.Get("Cookie")
++		return makeResponse(200, nil)
++	}}
++
++	session := newTestSession("expired_cookie", 0)
++	transport := NewCookieTransport(base, session, "", "test")
++
++	req, _ := http.NewRequest("POST", "https://grafana.example.com/api/ds", strings.NewReader(`{"q":1}`))
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if resp.StatusCode != 200 {
++		t.Errorf("status = %d, want 200 (retry should succeed)", resp.StatusCode)
++	}
++	if transport.(*cookieTransport).session.SessionCookie != "rotated_cookie" {
++		t.Errorf("cookie not rotated: %q", transport.(*cookieTransport).session.SessionCookie)
++	}
++	if !strings.Contains(gotCookie, "grafana_session=rotated_cookie") {
++		t.Errorf("retry used stale cookie header: %q", gotCookie)
++	}
++}
++
++func TestCookieTransport_InjectsCookieIntoRequest(t *testing.T) {
++	var gotCookie string
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		gotCookie = req.Header.Get("Cookie")
++		return makeResponse(200, nil)
++	}}
++
++	session := newTestSession("mysession", 0)
++	transport := NewCookieTransport(base, session, "", "test")
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/dashboards", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if gotCookie != "grafana_session=mysession" {
++		t.Errorf("Cookie header = %q, want %q", gotCookie, "grafana_session=mysession")
++	}
++}
++
++func TestCookieTransport_DetectsRotationAndUpdatesCookie(t *testing.T) {
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		return makeResponse(200, map[string]string{
++			"grafana_session": "rotated_cookie",
++		})
++	}}
++
++	session := newTestSession("original_cookie", 0)
++	transport := NewCookieTransport(base, session, "", "test").(*cookieTransport)
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/dashboards", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if transport.session.SessionCookie != "rotated_cookie" {
++		t.Errorf("in-memory cookie = %q, want %q", transport.session.SessionCookie, "rotated_cookie")
++	}
++}
++
++func TestCookieTransport_UpdatesExpiresAtAfterRotation(t *testing.T) {
++	// This is the regression test for the bug where ExpiresAt stayed stale
++	// after rotation, causing SSO prompts on restart.
++	futureExpiry := time.Now().Add(10 * time.Minute).Unix()
++
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		return makeResponse(200, map[string]string{
++			"grafana_session":        "rotated_cookie",
++			"grafana_session_expiry": strconv.FormatInt(futureExpiry, 10),
++		})
++	}}
++
++	session := newTestSession("original_cookie", 0)
++	session.ExpiresAt = time.Now().Add(-1 * time.Minute) // simulate stale original ExpiresAt
++	transport := NewCookieTransport(base, session, "", "test").(*cookieTransport)
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/dashboards", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++
++	if !transport.session.ExpiresAt.After(time.Now()) {
++		t.Errorf("ExpiresAt = %v should be in the future after rotation with new grafana_session_expiry",
++			transport.session.ExpiresAt)
++	}
++}
++
++func TestCookieTransport_PersistsRotationToDisk(t *testing.T) {
++	dir := t.TempDir()
++	cachePath := filepath.Join(dir, "session.json")
++
++	futureExpiry := time.Now().Add(10 * time.Minute).Unix()
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		return makeResponse(200, map[string]string{
++			"grafana_session":        "rotated_cookie",
++			"grafana_session_expiry": strconv.FormatInt(futureExpiry, 10),
++		})
++	}}
++
++	session := newTestSession("original_cookie", 0)
++	if err := SaveSession(cachePath, session); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++
++	transport := NewCookieTransport(base, session, cachePath, "test")
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/dashboards", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++
++	// Read cache from disk and verify it was updated
++	data, err := os.ReadFile(cachePath)
++	if err != nil {
++		t.Fatalf("reading cache: %v", err)
++	}
++	var onDisk CachedSession
++	if err := json.Unmarshal(data, &onDisk); err != nil {
++		t.Fatalf("unmarshalling cache: %v", err)
++	}
++	if onDisk.SessionCookie != "rotated_cookie" {
++		t.Errorf("on-disk cookie = %q, want %q", onDisk.SessionCookie, "rotated_cookie")
++	}
++	if !onDisk.ExpiresAt.After(time.Now()) {
++		t.Errorf("on-disk ExpiresAt = %v should be in the future", onDisk.ExpiresAt)
++	}
++}
++
++func TestCookieTransport_ReloadsExternallyRotatedCookieFromCache(t *testing.T) {
++	// Simulates another process writing a newer cookie to disk while
++	// the MCP server is running. The next RoundTrip should pick it up.
++	dir := t.TempDir()
++	cachePath := filepath.Join(dir, "session.json")
++
++	var requestCookie string
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		requestCookie = req.Header.Get("Cookie")
++		return makeResponse(200, nil)
++	}}
++
++	// Initial session saved to disk
++	original := newTestSession("original_cookie", time.Now().Add(10*time.Minute).Unix())
++	if err := SaveSession(cachePath, original); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++
++	transport := NewCookieTransport(base, original, cachePath, "test")
++
++	// Simulate another process writing a fresher cookie to disk
++	rotated := newTestSession("rotated_cookie", time.Now().Add(10*time.Minute).Unix())
++	if err := SaveSession(cachePath, rotated); err != nil {
++		t.Fatalf("SaveSession (rotated): %v", err)
++	}
++
++	// Next RoundTrip should pick up the externally rotated cookie
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/dashboards", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if !strings.Contains(requestCookie, "grafana_session=rotated_cookie") {
++		t.Errorf("request cookie = %q, want it to contain grafana_session=rotated_cookie", requestCookie)
++	}
++}
++
++func TestCookieTransport_NoUpdateWhenCookieUnchanged(t *testing.T) {
++	// If response does not set a new grafana_session, in-memory session stays unchanged.
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		return makeResponse(200, nil) // no Set-Cookie
++	}}
++
++	session := newTestSession("stable_cookie", 0)
++	transport := NewCookieTransport(base, session, "", "test").(*cookieTransport)
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/dashboards", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if transport.session.SessionCookie != "stable_cookie" {
++		t.Errorf("cookie should be unchanged, got %q", transport.session.SessionCookie)
++	}
++}
++
++func TestLoginSucceeded(t *testing.T) {
++	// A browser still sitting on /login must not count as success (stale-cookie trap).
++	cases := []struct {
++		currentURL, grafanaURL string
++		want                   bool
++	}{
++		{"https://g.example.com/login", "https://g.example.com", false},
++		{"https://g.example.com/", "https://g.example.com", true},
++		{"https://g.example.com/d/abc", "https://g.example.com", true},
++		{"https://evil.com/login", "https://g.example.com", false},
++	}
++	for _, c := range cases {
++		if got := loginSucceeded(c.currentURL, c.grafanaURL); got != c.want {
++			t.Errorf("loginSucceeded(%q, %q) = %v, want %v", c.currentURL, c.grafanaURL, got, c.want)
++		}
++	}
++}
++
++func TestRedactURL(t *testing.T) {
++	// OAuth query parameters (code, state) must never reach logs or error messages.
++	cases := []struct {
++		raw, want string
++	}{
++		{"https://g.example.com/login/generic_oauth?code=abc&state=xyz", "https://g.example.com/login/generic_oauth"},
++		{"https://g.example.com/", "https://g.example.com/"},
++		{"https://idp.example.com/authorize?client_id=x", "https://idp.example.com/authorize"},
++		{"http://[::1", "http://[::1"},              // url.Parse error: return the stripped string
++		{"http://[::1/x?code=abc", "http://[::1/x"}, // malformed URL: query still stripped
++	}
++	for _, c := range cases {
++		if got := redactURL(c.raw); got != c.want {
++			t.Errorf("redactURL(%q) = %q, want %q", c.raw, got, c.want)
++		}
++	}
++}
++
++// TestCookieTransport_NilSessionFastFails covers the Nov-11 wedge: a transport whose login failed must return a clean error on every call, never panic.
++func TestCookieTransport_NilSessionFastFails(t *testing.T) {
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		t.Error("base transport must not be reached without a session")
++		return makeResponse(500, nil)
++	}}
++	transport := &cookieTransport{base: base, cachePath: t.TempDir() + "/missing.json", grafanaURL: "https://grafana.example.com"}
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/x", nil)
++	for i := 0; i < 2; i++ {
++		resp, err := transport.RoundTrip(req)
++		if err == nil {
++			t.Fatalf("call %d: want fast-fail error, got resp %v", i+1, resp)
++		}
++		if !strings.Contains(err.Error(), "no Grafana SSO session") {
++			t.Errorf("call %d: err = %v, want 'no Grafana SSO session' failure", i+1, err)
++		}
++	}
++}
++
++// TestCookieTransport_AdoptsExternalCacheWithNilSession: after a failed login the transport must pick up a session another process minted.
++func TestCookieTransport_AdoptsExternalCacheWithNilSession(t *testing.T) {
++	var gotCookie string
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		gotCookie = req.Header.Get("Cookie")
++		return makeResponse(200, nil)
++	}}
++	cachePath := filepath.Join(t.TempDir(), "session-grafana.example.com.json")
++	if err := SaveSession(cachePath, newTestSession("externalcookie", 0)); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++	transport := &cookieTransport{base: base, cachePath: cachePath, grafanaURL: "https://grafana.example.com"}
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/x", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if transport.session == nil || transport.session.SessionCookie != "externalcookie" {
++		t.Errorf("session not adopted from cache: %+v", transport.session)
++	}
++	if !strings.Contains(gotCookie, "grafana_session=externalcookie") {
++		t.Errorf("Cookie header = %q, want adopted external cookie", gotCookie)
++	}
++}
++
++// TestLazyCookieTransport_FailedLoginThenNextCallNoPanic: first call fails the lazy login, the second call fast-fails cleanly (previously panicked).
++func TestLazyCookieTransport_FailedLoginThenNextCallNoPanic(t *testing.T) {
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		t.Error("base transport must not be reached when no session exists")
++		return makeResponse(500, nil)
++	}}
++	transport := NewLazyCookieTransport(base, LoginOptions{})
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/x", nil)
++	if _, err := transport.RoundTrip(req); err == nil || !strings.Contains(err.Error(), "chrome auth lazy login failed") {
++		t.Fatalf("first call err = %v, want 'chrome auth lazy login failed'", err)
++	}
++	if _, err := transport.RoundTrip(req); err == nil || !strings.Contains(err.Error(), "no Grafana SSO session") {
++		t.Fatalf("second call err = %v, want 'no Grafana SSO session' fast-fail", err)
++	}
++}
++
++// TestLazyCookieTransport_UsesValidCacheWithoutBrowser: lazy transport must use a valid cache on the first request and never launch a browser.
++func TestLazyCookieTransport_UsesValidCacheWithoutBrowser(t *testing.T) {
++	var gotCookie string
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		gotCookie = req.Header.Get("Cookie")
++		return makeResponse(200, nil)
++	}}
++	cachePath := filepath.Join(t.TempDir(), "session-grafana.example.com.json")
++	if err := SaveSession(cachePath, newTestSession("cachedcookie", 0)); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++	transport := NewLazyCookieTransport(base, LoginOptions{GrafanaURL: "https://grafana.example.com", CachePath: cachePath})
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/x", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if !strings.Contains(gotCookie, "grafana_session=cachedcookie") {
++		t.Errorf("Cookie header = %q, want cached cookie", gotCookie)
++	}
++}
++
++// TestLazyCookieTransport_UsesRotationExpiredCacheWithoutBrowser: a past grafana_session_expiry is only a rotation hint; the first request must send the cached cookie instead of calling Login().
++func TestLazyCookieTransport_UsesRotationExpiredCacheWithoutBrowser(t *testing.T) {
++	var gotCookie string
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		gotCookie = req.Header.Get("Cookie")
++		return makeResponse(200, nil)
++	}}
++	cachePath := filepath.Join(t.TempDir(), "session-grafana.example.com.json")
++	stale := newTestSession("stalecookie", time.Now().Add(-time.Minute).Unix())
++	stale.ExpiresAt = time.Now().Add(-time.Minute)
++	if err := SaveSession(cachePath, stale); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++	if s, _ := LoadCachedSession(cachePath, "https://grafana.example.com"); s != nil {
++		t.Fatal("precondition: cache should be client-expired")
++	}
++	orig := loginFn
++	loginFn = func(LoginOptions) (*CachedSession, error) {
++		t.Fatal("Login() called for a rotation-expired cache")
++		return nil, nil
++	}
++	t.Cleanup(func() { loginFn = orig })
++	transport := NewLazyCookieTransport(base, LoginOptions{GrafanaURL: "https://grafana.example.com", CachePath: cachePath})
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/x", nil)
++	if _, err := transport.RoundTrip(req); err != nil {
++		t.Fatalf("RoundTrip: %v (browser login attempted?)", err)
++	}
++	if !strings.Contains(gotCookie, "grafana_session=stalecookie") {
++		t.Errorf("Cookie header = %q, want stale cached cookie", gotCookie)
++	}
++}
++
++// TestCookieTransport_Bare401RotatesViaEndpointAndRetries: a GET hitting session.token.rotate is rotated via the endpoint, persisted and retried.
++func TestCookieTransport_Bare401RotatesViaEndpointAndRetries(t *testing.T) {
++	var rotateCalls int
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		c, _ := req.Cookie(sessionCookieName)
++		switch {
++		case req.Method == http.MethodPost && req.URL.Path == "/api/user/auth-tokens/rotate":
++			rotateCalls++
++			return makeResponse(200, map[string]string{sessionCookieName: "rotatedcookie"})
++		case c != nil && c.Value == "rotatedcookie":
++			return makeResponse(200, nil)
++		default:
++			return makeResponse(401, nil)
++		}
++	}}
++	cachePath := filepath.Join(t.TempDir(), "session-grafana.example.com.json")
++	if err := SaveSession(cachePath, newTestSession("oldcookie", 0)); err != nil {
++		t.Fatalf("SaveSession: %v", err)
++	}
++	transport := NewCookieTransport(base, newTestSession("oldcookie", 0), cachePath, "mcp-server")
++
++	req, _ := http.NewRequest("GET", "https://grafana.example.com/api/x", nil)
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if resp.StatusCode != 200 {
++		t.Fatalf("status = %d, want 200 after rotate+retry", resp.StatusCode)
++	}
++	if rotateCalls != 1 {
++		t.Errorf("rotate calls = %d, want 1", rotateCalls)
++	}
++	if s, _ := LoadCachedSessionIgnoreExpiry(cachePath, "https://grafana.example.com"); s == nil || s.SessionCookie != "rotatedcookie" {
++		t.Errorf("rotated cookie not persisted: %+v", s)
++	}
++}
++
++// Concurrent bare 401s on the same cookie must rotate once; the loser adopts the winner's token.
++func TestCookieTransport_ConcurrentBare401RotatesOnce(t *testing.T) {
++	var rotateCalls atomic.Int32
++	base := &fakeTransport{fn: func(req *http.Request) *http.Response {
++		c, _ := req.Cookie(sessionCookieName)
++		switch {
++		case req.URL.Path == "/api/user/auth-tokens/rotate":
++			rotateCalls.Add(1)
++			time.Sleep(50 * time.Millisecond)
++			return makeResponse(200, map[string]string{sessionCookieName: "rotatedcookie"})
++		case c != nil && c.Value == "rotatedcookie":
++			return makeResponse(200, nil)
++		default:
++			return makeResponse(401, nil)
++		}
++	}}
++	transport := NewCookieTransport(base, newTestSession("oldcookie", 0), "", "mcp-server")
++
++	var wg sync.WaitGroup
++	codes := make([]int, 2)
++	for i := range codes {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			req, _ := http.NewRequest("GET", "https://grafana.example.com/api/x", nil)
++			if resp, err := transport.RoundTrip(req); err == nil {
++				codes[i] = resp.StatusCode
++			}
++		}(i)
++	}
++	wg.Wait()
++	if codes[0] != 200 || codes[1] != 200 {
++		t.Fatalf("statuses = %v, want both 200", codes)
++	}
++	if n := rotateCalls.Load(); n != 1 {
++		t.Fatalf("rotate calls = %d, want 1", n)
++	}
++}
+diff --git a/chromeauth/keeper.go b/chromeauth/keeper.go
+new file mode 100644
+index 0000000..c0066b3
+--- /dev/null
++++ b/chromeauth/keeper.go
+@@ -0,0 +1,270 @@
++package chromeauth
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/mxschmitt/playwright-go"
++)
++
++// KeeperOptions configures the session keeper loop (see RunKeeper).
++type KeeperOptions struct {
++	// GrafanaURLs lists the Grafana instances whose sessions are kept alive.
++	GrafanaURLs []string
++
++	// Interval between keep-alive passes per instance.
++	Interval time.Duration
++
++	// BrowserChannel selects an installed browser instead of bundled Chromium.
++	BrowserChannel string
++
++	// Headless runs the keeper browser without a window; the first login of the day needs a visible browser (the IdP refuses silent sign-in).
++	Headless bool
++
++	// CachePath overrides the session cache file (mirrors --chrome-auth-cache); only used when keeping a single instance alive.
++	CachePath string
++
++	// HTTPClient is used for keep-alive pings so callers can apply TLS and proxy settings; nil means a plain client with a 30-second timeout.
++	HTTPClient *http.Client
++}
++
++// RunKeeper keeps Grafana sessions alive forever: it pings each instance with the cached session cookie, persists rotations to the shared cache files, and re-mints dead sessions inside its own long-lived browser, whose IdP session cookies make the re-mint silent.
++func RunKeeper(opts KeeperOptions) error {
++	urls := normalizeKeeperURLs(opts.GrafanaURLs)
++	if len(urls) == 0 {
++		return fmt.Errorf("--chrome-auth-keeper: set GRAFANA_URLS (comma-separated) or GRAFANA_URL")
++	}
++	if opts.CachePath != "" && len(urls) > 1 {
++		return fmt.Errorf("--chrome-auth-keeper: --chrome-auth-cache is only valid with a single Grafana URL; unset it and rely on the per-URL cache files")
++	}
++	opts.GrafanaURLs = urls
++	if opts.Interval <= 0 {
++		opts.Interval = 5 * time.Minute
++	}
++	if opts.HTTPClient == nil {
++		opts.HTTPClient = &http.Client{Timeout: 30 * time.Second}
++	}
++
++	if err := playwright.Install(&playwright.RunOptions{
++		Browsers: []string{"chromium"},
++		Verbose:  false,
++		Stdout:   os.Stderr,
++		Stderr:   os.Stderr,
++	}); err != nil {
++		return fmt.Errorf("installing Playwright browsers: %w", err)
++	}
++	pw, err := playwright.Run()
++	if err != nil {
++		return fmt.Errorf("starting Playwright: %w", err)
++	}
++	defer func() {
++		if stopErr := pw.Stop(); stopErr != nil {
++			slog.Warn("Failed to stop Playwright", "error", stopErr)
++		}
++	}()
++
++	// Same profile as Login(), so the keeper browser inherits the IdP session and other processes share the cookies it mints.
++	profileBase := opts.CachePath
++	if profileBase == "" {
++		profileBase = DefaultCachePath(urls[0])
++	}
++	profileDir := filepath.Join(filepath.Dir(profileBase), "browser-profile")
++	if err := os.MkdirAll(profileDir, 0o700); err != nil {
++		return fmt.Errorf("creating browser profile dir: %w", err)
++	}
++	markProfileClean(profileDir)
++	persistOpts := playwright.BrowserTypeLaunchPersistentContextOptions{
++		Headless: playwright.Bool(opts.Headless),
++	}
++	if opts.BrowserChannel != "" {
++		persistOpts.Channel = playwright.String(opts.BrowserChannel)
++	}
++	slog.Info("Session keeper starting", "urls", strings.Join(urls, ","), "interval", opts.Interval.String())
++	context, err := pw.Chromium.LaunchPersistentContext(profileDir, persistOpts)
++	if err != nil {
++		return fmt.Errorf("launching browser (another mcp-grafana may hold the profile): %w", err)
++	}
++	defer context.Close()
++	page, err := context.NewPage()
++	if err != nil {
++		return fmt.Errorf("creating new page: %w", err)
++	}
++	// A persistent profile restores every page earlier keepers left open; close them so the window has exactly one tab.
++	for _, p := range context.Pages() {
++		if p != page {
++			_ = p.Close()
++		}
++	}
++
++	// A closed browser window must not leave a zombie keeper: exit so status shows keeper DOWN and a plain up restores it.
++	context.OnClose(func(playwright.BrowserContext) {
++		slog.Error("Keeper browser closed — exiting (restart the keeper)")
++		os.Exit(1)
++	})
++	// Same for a closed tab: a dead page handle fails every mint while the process looks UP.
++	page.OnClose(func(playwright.Page) {
++		slog.Error("Keeper working page closed — exiting (restart the keeper)")
++		os.Exit(1)
++	})
++
++	// Per-URL goroutines so a stuck re-mint cannot starve other pings; mintMu serializes mints on the shared page.
++	var mintMu sync.Mutex
++	for _, grafanaURL := range urls {
++		go func(grafanaURL string) {
++			for {
++				keepAlive(grafanaURL, opts, context, page, &mintMu)
++				time.Sleep(opts.Interval)
++			}
++		}(grafanaURL)
++	}
++	select {} // ponytail: runs until the browser closes (OnClose exits) or the process is killed
++}
++
++// normalizeKeeperURLs trims whitespace and trailing slashes from raw URLs.
++func normalizeKeeperURLs(raw []string) []string {
++	var urls []string
++	for _, u := range raw {
++		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
++			urls = append(urls, u)
++		}
++	}
++	return urls
++}
++
++// keepAlive pings one instance and re-mints via the keeper's live browser when the session is dead.
++func keepAlive(grafanaURL string, opts KeeperOptions, context playwright.BrowserContext, page playwright.Page, mintMu *sync.Mutex) {
++	cachePath := opts.CachePath
++	if cachePath == "" {
++		cachePath = DefaultCachePath(grafanaURL)
++	}
++	if b := context.Browser(); b != nil && !b.IsConnected() {
++		slog.Error("Keeper browser gone — exiting (restart the keeper)", "url", grafanaURL)
++		os.Exit(1)
++	}
++	if !pingNeedsMint(opts.HTTPClient, grafanaURL, cachePath) {
++		return
++	}
++	slog.Info("Session dead, re-minting in keeper browser", "url", grafanaURL)
++	type mintResult struct {
++		session *CachedSession
++		err     error
++	}
++	res := make(chan mintResult, 1)
++	mintMu.Lock()
++	go func() {
++		s, err := mintSession(context, page, grafanaURL, defaultCacheTTL, opts.Headless, "keeper")
++		res <- mintResult{s, err}
++	}()
++	var session *CachedSession
++	var mintErr error
++	select {
++	case r := <-res:
++		mintMu.Unlock()
++		session, mintErr = r.session, r.err
++	case <-time.After(6 * time.Minute):
++		mintMu.Unlock() // ponytail: the wedged goroutine is abandoned; we exit below anyway
++		slog.Error("Keeper mint timed out — browser wedged, exiting (restart the keeper)", "url", grafanaURL)
++		os.Exit(1)
++	}
++	if mintErr != nil {
++		if isFatalBrowserErr(mintErr) {
++			slog.Error("Keeper browser unusable — exiting (restart the keeper)", "url", grafanaURL, "error", mintErr)
++			os.Exit(1)
++		}
++		slog.Error("Keeper re-mint failed", "url", grafanaURL, "error", mintErr)
++		return
++	}
++	if saveErr := SaveSession(cachePath, session); saveErr != nil {
++		slog.Warn("Could not save keeper session", "error", saveErr)
++	}
++}
++
++// pingNeedsMint sends one authenticated request with the cached session cookie and persists any rotation. It reports whether the session needs a browser re-mint; unreachable Grafana or transient 5xx count as alive, because minting would fail too. A bare 401 gets one cache-reload retry: the server's API calls rotate the token and write the shared cache, so a 401 can be a lost race rather than a dead session.
++func pingNeedsMint(client *http.Client, grafanaURL, cachePath string) bool {
++	if client == nil {
++		client = &http.Client{Timeout: 30 * time.Second}
++	}
++	session, err := LoadCachedSessionIgnoreExpiry(cachePath, grafanaURL)
++	if err != nil || session == nil {
++		return true
++	}
++ping:
++	for attempt := 0; ; attempt++ {
++		req, err := http.NewRequest(http.MethodGet, grafanaURL+"/api/user", nil)
++		if err != nil {
++			slog.Warn("Keeper cannot build request", "url", grafanaURL, "error", err)
++			return true
++		}
++		addCookie(req, sessionCookieName, session.SessionCookie)
++		for _, c := range session.ExtraSessionCookies {
++			addCookie(req, c.Name, c.Value)
++		}
++		resp, err := client.Do(req)
++		if err != nil {
++			slog.Warn("Keeper ping failed, keeping session", "url", grafanaURL, "error", err)
++			return false
++		}
++		_, _ = io.Copy(io.Discard, resp.Body)
++		resp.Body.Close()
++
++		// Mirror the transport's rotation handling: a new underscore grafana_session is a rotation to persist.
++		if newVal := extractSetCookie(resp, sessionCookieName); newVal != "" && newVal != session.SessionCookie {
++			session.SessionCookie = newVal
++			if expiry := extractSetCookie(resp, "grafana_session_expiry"); expiry != "" {
++				setExtraCookie(session, "grafana_session_expiry", expiry)
++			}
++			session.ExpiresAt = sessionExpiresAt(session.ExtraSessionCookies, time.Now(), 10*time.Minute)
++			session.UpdatedBy = "keeper"
++			if saveErr := SaveSession(cachePath, session); saveErr != nil {
++				slog.Warn("Keeper failed to persist rotated session", "url", grafanaURL, "error", saveErr)
++			} else {
++				slog.Info("Keeper rotated session", "url", grafanaURL, "expires_at", session.ExpiresAt)
++			}
++			if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
++				continue // ponytail: rotate-401 retry, single; loop here if Grafana ever rotates twice per ping
++			}
++		}
++		// Only 401 means the session is dead; a 5xx proxy error or odd status is transient and minting would fail too.
++		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusUnauthorized {
++			slog.Warn("Keeper ping returned unexpected status, keeping session", "url", grafanaURL, "status", resp.StatusCode)
++			return false
++		}
++		// Grafana 10+ answers a rotation-due token with a bare 401 session.token.rotate; rotate via the endpoint before declaring death.
++		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
++			if fresh, err := LoadCachedSessionIgnoreExpiry(cachePath, grafanaURL); err == nil && fresh != nil && fresh.SessionCookie != session.SessionCookie {
++				session = fresh
++				continue ping
++			}
++			if rotated := rotateSession(context.Background(), client.Do, grafanaURL, session, "keeper"); rotated != nil {
++				session = rotated
++				if saveErr := SaveSession(cachePath, session); saveErr != nil {
++					slog.Warn("Keeper failed to persist rotated session", "url", grafanaURL, "error", saveErr)
++				} else {
++					slog.Info("Keeper rotated session via rotate endpoint", "url", grafanaURL, "expires_at", session.ExpiresAt)
++				}
++				continue ping
++			}
++		}
++		// A bare 401 may be a rotation race: the server persists a fresh token to the shared cache shortly after our load. Watch the cache for ~2 s before declaring death; reads are local, no extra Grafana requests.
++		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
++			for i := 0; i < 8; i++ {
++				time.Sleep(250 * time.Millisecond)
++				fresh, err := LoadCachedSessionIgnoreExpiry(cachePath, grafanaURL)
++				if err == nil && fresh != nil && fresh.SessionCookie != session.SessionCookie {
++					slog.Info("Keeper ping 401 but cache holds a fresher cookie — retrying once", "url", grafanaURL)
++					session = fresh
++					continue ping
++				}
++			}
++		}
++		return resp.StatusCode == http.StatusUnauthorized
++	}
++}
+diff --git a/chromeauth/keeper_test.go b/chromeauth/keeper_test.go
+new file mode 100644
+index 0000000..c9f0200
+--- /dev/null
++++ b/chromeauth/keeper_test.go
+@@ -0,0 +1,298 @@
++package chromeauth
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strconv"
++	"testing"
++	"time"
++)
++
++// keeperTestSession builds a valid cached session for the given Grafana URL.
++func keeperTestSession(grafanaURL string) *CachedSession {
++	return &CachedSession{
++		GrafanaURL:    grafanaURL,
++		SessionCookie: "old-session-cookie",
++		CachedAt:      time.Now(),
++		ExpiresAt:     time.Now().Add(time.Hour),
++		UpdatedBy:     "login",
++	}
++}
++
++func TestPingNeedsMint_MissingCacheReturnsTrue(t *testing.T) {
++	if !pingNeedsMint(nil, "https://grafana.example.com", filepath.Join(t.TempDir(), "session-x.json")) {
++		t.Fatal("missing cache file must need a mint")
++	}
++}
++
++func TestPingNeedsMint_200ReturnsFalse(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/api/user" {
++			t.Errorf("unexpected path %s", r.URL.Path)
++		}
++		if c, err := r.Cookie(sessionCookieName); err != nil || c.Value != "old-session-cookie" {
++			t.Errorf("session cookie not sent: %v %q", err, c)
++		}
++		w.WriteHeader(http.StatusOK)
++	}))
++	defer srv.Close()
++
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("200 must not need a mint")
++	}
++}
++
++func TestPingNeedsMint_401ReturnsTrue(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusUnauthorized)
++	}))
++	defer srv.Close()
++
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if !pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("401 must need a mint")
++	}
++}
++
++func TestPingNeedsMint_RotationPersisted(t *testing.T) {
++	expiry := time.Now().Add(9 * time.Minute)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Add("Set-Cookie", "grafana_session=rotated-cookie; Path=/")
++		w.Header().Add("Set-Cookie", "grafana_session_expiry="+strconv.FormatInt(expiry.Unix(), 10)+"; Path=/")
++		w.WriteHeader(http.StatusOK)
++	}))
++	defer srv.Close()
++
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("200 with rotation must not need a mint")
++	}
++	fresh, err := LoadCachedSessionIgnoreExpiry(cachePath, srv.URL)
++	if err != nil || fresh == nil {
++		t.Fatalf("reload failed: %v %v", fresh, err)
++	}
++	if fresh.SessionCookie != "rotated-cookie" {
++		t.Errorf("rotation not persisted, got %q", fresh.SessionCookie)
++	}
++	if fresh.UpdatedBy != "keeper" {
++		t.Errorf("UpdatedBy = %q, want keeper", fresh.UpdatedBy)
++	}
++}
++
++func TestPingNeedsMint_Rotate401Retries(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if c, err := r.Cookie(sessionCookieName); err == nil && c.Value == "rotated-cookie" {
++			w.WriteHeader(http.StatusOK)
++			return
++		}
++		w.Header().Add("Set-Cookie", "grafana_session=rotated-cookie; Path=/")
++		w.WriteHeader(http.StatusUnauthorized)
++	}))
++	defer srv.Close()
++
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("rotate-401 must retry with the rotated cookie, not mint")
++	}
++}
++
++// Simulates the rotation race: the server persists a rotated token to the shared cache while our ping is in flight.
++func TestPingNeedsMint_Bare401RetriesWithReloadedCache(t *testing.T) {
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	var srv *httptest.Server
++	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if c, err := r.Cookie(sessionCookieName); err == nil && c.Value == "fresh-session-cookie" {
++			w.WriteHeader(http.StatusOK)
++			return
++		}
++		fresh := keeperTestSession(srv.URL)
++		fresh.SessionCookie = "fresh-session-cookie"
++		if err := SaveSession(cachePath, fresh); err != nil {
++			t.Errorf("handler cannot persist rotation: %v", err)
++		}
++		w.WriteHeader(http.StatusUnauthorized)
++	}))
++	defer srv.Close()
++
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("bare 401 with a fresher cached cookie must retry, not mint")
++	}
++}
++
++// The server's cache write lands AFTER our 401 read: the bounded ~2 s cache watch must still catch it.
++func TestPingNeedsMint_Bare401RetriesWithDelayedCacheWrite(t *testing.T) {
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	var srv *httptest.Server
++	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if c, err := r.Cookie(sessionCookieName); err == nil && c.Value == "fresh-session-cookie" {
++			w.WriteHeader(http.StatusOK)
++			return
++		}
++		if r.URL.Path != "/api/user" {
++			w.WriteHeader(http.StatusUnauthorized)
++			return
++		}
++		go func() {
++			time.Sleep(500 * time.Millisecond)
++			fresh := keeperTestSession(srv.URL)
++			fresh.SessionCookie = "fresh-session-cookie"
++			if err := SaveSession(cachePath, fresh); err != nil {
++				t.Errorf("handler cannot persist rotation: %v", err)
++			}
++		}()
++		w.WriteHeader(http.StatusUnauthorized)
++	}))
++	defer srv.Close()
++
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("401 with a cache write landing 500 ms later must be caught by the bounded watch")
++	}
++}
++
++// A genuinely dead session must not pay for a same-cookie retry.
++func TestPingNeedsMint_Bare401WithUnchangedCacheSendsOneRequest(t *testing.T) {
++	var requests int
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/api/user" {
++			requests++
++		}
++		w.WriteHeader(http.StatusUnauthorized)
++	}))
++	defer srv.Close()
++
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if !pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("bare 401 with unchanged cache must need a mint")
++	}
++	if requests != 1 {
++		t.Fatalf("requests = %d, want 1 ping (no same-cookie retry)", requests)
++	}
++}
++
++func TestPingNeedsMint_UnreachableKeepsSession(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusOK)
++	}))
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	srv.Close()
++
++	if pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("unreachable Grafana must not trigger a mint")
++	}
++}
++
++func TestNormalizeKeeperURLs(t *testing.T) {
++	got := normalizeKeeperURLs([]string{" https://a.example.com/ ", "", "https://b.example.com"})
++	want := []string{"https://a.example.com", "https://b.example.com"}
++	if len(got) != len(want) {
++		t.Fatalf("got %v, want %v", got, want)
++	}
++	for i := range want {
++		if got[i] != want[i] {
++			t.Fatalf("got %v, want %v", got, want)
++		}
++	}
++}
++
++func TestIsFatalBrowserErr(t *testing.T) {
++	cases := []struct {
++		err  error
++		want bool
++	}{
++		{nil, false},
++		{errors.New("navigating to login URL: Frame.Goto: net::ERR_CONNECTION_REFUSED"), false},
++		{errors.New("navigating to login URL: Frame.Goto: playwright: target closed: Target page, context or browser has been closed"), true},
++		{errors.New("playwright: Target closed"), true},
++	}
++	for _, tc := range cases {
++		if got := isFatalBrowserErr(tc.err); got != tc.want {
++			t.Errorf("isFatalBrowserErr(%v) = %v, want %v", tc.err, got, tc.want)
++		}
++	}
++}
++
++func TestMarkProfileClean(t *testing.T) {
++	dir := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(dir, "Default"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	prefsPath := filepath.Join(dir, "Default", "Preferences")
++	if err := os.WriteFile(prefsPath, []byte(`{"profile":{"exit_type":"Crashed"},"other":1}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	markProfileClean(dir)
++	data, err := os.ReadFile(prefsPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var prefs map[string]any
++	if err := json.Unmarshal(data, &prefs); err != nil {
++		t.Fatal(err)
++	}
++	if prefs["other"] != float64(1) {
++		t.Errorf("unrelated keys must survive: %v", prefs)
++	}
++	prof := prefs["profile"].(map[string]any)
++	if prof["exit_type"] != "Normal" || prof["exited_cleanly"] != true {
++		t.Errorf("profile not marked clean: %v", prof)
++	}
++	markProfileClean(filepath.Join(dir, "missing-profile")) // must not create or error
++}
++
++// Grafana 10+: a rotation-due token gets a bare 401 and only POST /api/user/auth-tokens/rotate issues a new one.
++func TestPingNeedsMint_Bare401RotatesViaEndpoint(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		c, _ := r.Cookie(sessionCookieName)
++		switch {
++		case r.Method == http.MethodPost && r.URL.Path == "/api/user/auth-tokens/rotate" && c != nil && c.Value == "old-session-cookie":
++			w.Header().Add("Set-Cookie", "grafana_session=rotated-cookie; Path=/")
++			w.WriteHeader(http.StatusOK)
++		case c != nil && c.Value == "rotated-cookie":
++			w.WriteHeader(http.StatusOK)
++		default:
++			w.WriteHeader(http.StatusUnauthorized)
++		}
++	}))
++	defer srv.Close()
++
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	if pingNeedsMint(nil, srv.URL, cachePath) {
++		t.Fatal("bare 401 with a rotatable token must rotate, not mint")
++	}
++	fresh, err := LoadCachedSessionIgnoreExpiry(cachePath, srv.URL)
++	if err != nil || fresh == nil || fresh.SessionCookie != "rotated-cookie" {
++		t.Fatalf("rotated cookie not persisted: %+v %v", fresh, err)
++	}
++}
+diff --git a/cmd/mcp-grafana/main.go b/cmd/mcp-grafana/main.go
+index 05fc77f..8133fab 100644
+--- a/cmd/mcp-grafana/main.go
++++ b/cmd/mcp-grafana/main.go
+@@ -1,3 +1,5 @@
++// Modified from grafana/mcp-grafana for mcp-grafana-chromeauth; see NOTICE.
++
+ package main
+ 
+ import (
+@@ -22,6 +24,7 @@ import (
+ 	"github.com/modelcontextprotocol/go-sdk/mcp"
+ 
+ 	mcpgrafana "github.com/grafana/mcp-grafana/v2"
++	"github.com/grafana/mcp-grafana/v2/chromeauth"
+ 	"github.com/grafana/mcp-grafana/v2/observability"
+ 	"github.com/grafana/mcp-grafana/v2/resources"
+ 	"github.com/grafana/mcp-grafana/v2/tools"
+@@ -166,6 +169,15 @@ type grafanaConfig struct {
+ 
+ 	maxLokiLogLimit int
+ 
++	// Chrome-based SSO auth configuration
++	chromeAuth            bool
++	chromeAuthCachePath   string
++	chromeAuthBrowserChan string
++
++	// Session keeper (runs instead of the MCP server)
++	chromeAuthKeeper         bool
++	chromeAuthKeeperInterval time.Duration
++
+ 	lokiGuardrailMode      string
+ 	lokiGuardrailMaxBytes  int64
+ 	lokiGuardrailMaxRange  time.Duration
+@@ -255,6 +267,15 @@ func (gc *grafanaConfig) addFlags() {
+ 
+ 	flag.IntVar(&gc.maxLokiLogLimit, "max-loki-log-limit", tools.MaxLokiLogLimit, "Maximum number of log lines returned per query_loki_logs call")
+ 
++	// Chrome SSO flags; login is deferred until the first Grafana request.
++	flag.BoolVar(&gc.chromeAuth, "chrome-auth", false, "Enable browser-based SSO authentication via Playwright (opens a visible browser window on first use)")
++	flag.StringVar(&gc.chromeAuthCachePath, "chrome-auth-cache", "", "Path to store the cached browser session (default: ~/.config/mcp-grafana/session.json)")
++	flag.StringVar(&gc.chromeAuthBrowserChan, "chrome-auth-browser", "", "Browser channel for SSO login, e.g. 'chrome' or 'msedge' (default: bundled Chromium)")
++
++	// Session keeper: keeps Grafana sessions alive instead of serving MCP (see README "Session keep-alive").
++	flag.BoolVar(&gc.chromeAuthKeeper, "chrome-auth-keeper", false, "Run the session keeper instead of the MCP server: ping each Grafana URL (GRAFANA_URLS, comma-separated, or GRAFANA_URL) every --chrome-auth-keeper-interval, persist rotations to the shared session cache, and re-mint dead sessions inside one long-lived SSO browser. The first login of the day may need CHROMEAUTH_HEADED=1.")
++	flag.DurationVar(&gc.chromeAuthKeeperInterval, "chrome-auth-keeper-interval", 5*time.Minute, "Keep-alive ping interval for --chrome-auth-keeper")
++
+ 	flag.StringVar(&gc.lokiGuardrailMode, "loki-guardrail-mode", mcpgrafana.LokiGuardrailOff, "Loki query cost guardrail mode for query_loki_logs and query_loki_patterns: 'off' (default), 'shadow' (evaluate and log queries that would be blocked, but let them run; still pays the index/stats round trip, including for queries a static check already blocks), or 'enforce' (reject blocked queries with rewrite guidance). Falls back to the GRAFANA_LOKI_GUARDRAIL_MODE environment variable when the flag is not set.")
+ 	flag.Int64Var(&gc.lokiGuardrailMaxBytes, "loki-guardrail-max-bytes", 100<<30, "Maximum bytes a single query_loki_logs call may scan, estimated via Loki's index/stats API before running the query (query_loki_patterns is checked for selector and time range only, since patterns are served by the pattern ingesters). 0 disables the byte-budget check. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_MAX_BYTES environment variable when the flag is not set.")
+ 	flag.StringVar(&gc.lokiGuardrailOnFailure, "loki-guardrail-on-estimate-failure", mcpgrafana.LokiGuardrailFailureAllow, "What the Loki guardrail does when it cannot assess a query (no stream selector it understands, or the index/stats estimate failed): 'allow' (default) runs the query, 'block' rejects it in enforce mode. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_ON_ESTIMATE_FAILURE environment variable when the flag is not set.")
+@@ -1555,6 +1576,14 @@ func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt
+ 	}
+ }
+ 
++// keeperGrafanaURLs resolves the keeper's Grafana instances from the comma-separated GRAFANA_URLS env var, falling back to GRAFANA_URL.
++func keeperGrafanaURLs(urlsCSV, single string) []string {
++	if urlsCSV == "" {
++		urlsCSV = single
++	}
++	return strings.Split(urlsCSV, ",")
++}
++
+ func main() {
+ 	var transport string
+ 	flag.StringVar(&transport, "t", "stdio", "Transport type (stdio, sse or streamable-http)")
+@@ -1748,6 +1777,36 @@ func main() {
+ 			SkipVerify: gc.tlsSkipVerify,
+ 		}
+ 	}
++	// The keeper runs instead of the MCP server; pings reuse the server's TLS and SOCKS5 transport settings, but never the cookie transport or API-key auth (the ping tests the user session).
++	if gc.chromeAuthKeeper {
++		pingCfg := grafanaConfig
++		pingCfg.ChromeAuth = mcpgrafana.ChromeAuthConfig{}
++		pingTransport, err := mcpgrafana.BuildTransport(&pingCfg, nil, mcpgrafana.WithoutAuth(), mcpgrafana.WithoutOtel())
++		if err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			os.Exit(1)
++		}
++		if err := chromeauth.RunKeeper(chromeauth.KeeperOptions{
++			GrafanaURLs:    keeperGrafanaURLs(os.Getenv("GRAFANA_URLS"), os.Getenv("GRAFANA_URL")),
++			Interval:       gc.chromeAuthKeeperInterval,
++			BrowserChannel: gc.chromeAuthBrowserChan,
++			Headless:       os.Getenv("CHROMEAUTH_HEADED") != "1",
++			CachePath:      gc.chromeAuthCachePath,
++			HTTPClient:     &http.Client{Transport: pingTransport, Timeout: 30 * time.Second},
++		}); err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			os.Exit(1)
++		}
++		return
++	}
++
++	if gc.chromeAuth {
++		grafanaConfig.ChromeAuth = mcpgrafana.ChromeAuthConfig{
++			Enabled:        true,
++			CachePath:      gc.chromeAuthCachePath,
++			BrowserChannel: gc.chromeAuthBrowserChan,
++		}
++	}
+ 
+ 	promEnforcedMatchers, err := tools.ParseEnforcedMatchers(gc.prometheusEnforcedMatchers)
+ 	if err != nil {
+diff --git a/go.mod b/go.mod
+index 8899b3b..684b696 100644
+--- a/go.mod
++++ b/go.mod
+@@ -22,6 +22,7 @@ require (
+ 	github.com/invopop/jsonschema v0.14.0
+ 	github.com/itchyny/gojq v0.12.20
+ 	github.com/modelcontextprotocol/go-sdk v1.8.0
++	github.com/mxschmitt/playwright-go v0.6201.1
+ 	github.com/prometheus/alertmanager v0.35.0
+ 	github.com/prometheus/client_golang v1.25.0
+ 	github.com/prometheus/common v0.74.0
+@@ -52,9 +53,11 @@ require (
+ 	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.8 // indirect
+ 	github.com/aws/aws-sdk-go-v2/service/sns v1.47.5 // indirect
+ 	github.com/coreos/go-systemd/v22 v22.7.0 // indirect
++	github.com/deckarep/golang-set/v2 v2.8.0 // indirect
+ 	github.com/fsnotify/fsnotify v1.10.1 // indirect
+ 	github.com/go-openapi/runtime/server-middleware v0.33.4 // indirect
+ 	github.com/go-openapi/swag/pools v0.29.2 // indirect
++	github.com/go-stack/stack v1.8.1 // indirect
+ 	github.com/google/btree v1.1.3 // indirect
+ 	github.com/hashicorp/errwrap v1.1.0 // indirect
+ 	github.com/hashicorp/go-immutable-radix v1.3.1 // indirect
+diff --git a/go.sum b/go.sum
+index 51a0e96..dfa9aa7 100644
+--- a/go.sum
++++ b/go.sum
+@@ -291,6 +291,8 @@ github.com/coreos/go-systemd/v22 v22.7.0/go.mod h1:xNUYtjHu2EDXbsxz1i41wouACIwT7
+ github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
+ github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
++github.com/deckarep/golang-set/v2 v2.8.0 h1:swm0rlPCmdWn9mESxKOjWk8hXSqoxOp+ZlfuyaAdFlQ=
++github.com/deckarep/golang-set/v2 v2.8.0/go.mod h1:VAky9rY/yGXJOLEDv3OMci+7wtDpOF4IN+y82NBOac4=
+ github.com/dennwc/varint v1.0.0 h1:kGNFFSSw8ToIy3obO/kKr8U9GZYUAxQEVuix4zfDWzE=
+ github.com/dennwc/varint v1.0.0/go.mod h1:hnItb35rvZvJrbTALZtY/iQfDs48JKRG1RPpgziApxA=
+ github.com/dustin/go-humanize v1.0.0/go.mod h1:HtrtbFcZ19U5GC7JDqmcUSB87Iq5E25KnS6fMYU6eOk=
+@@ -412,6 +414,8 @@ github.com/go-playground/locales v0.13.0/go.mod h1:taPMhCMXrRLJO55olJkUXHZBHCxTM
+ github.com/go-playground/universal-translator v0.17.0/go.mod h1:UkSxE5sNxxRwHyU+Scu5vgOQjsIJAF8j9muTVoKLVtA=
+ github.com/go-playground/validator/v10 v10.4.1/go.mod h1:nlOn6nFhuKACm19sB/8EGNn9GlaMV7XkbRSipzJ0Ii4=
+ github.com/go-stack/stack v1.8.0/go.mod h1:v0f6uXyyMGvRgIKkXu+yp6POWl0qKG85gN/melR3HDY=
++github.com/go-stack/stack v1.8.1 h1:ntEHSVwIt7PNXNpgPmVfMrNhLtgjlmnZha2kOpuRiDw=
++github.com/go-stack/stack v1.8.1/go.mod h1:dcoOX6HbPZSZptuspn9bctJ+N/CnF5gGygcUP3XYfe4=
+ github.com/go-viper/mapstructure/v2 v2.5.0 h1:vM5IJoUAy3d7zRSVtIwQgBj7BiWtMPfmPEgAXnvj1Ro=
+ github.com/go-viper/mapstructure/v2 v2.5.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
+ github.com/goccy/go-json v0.10.6 h1:p8HrPJzOakx/mn/bQtjgNjdTcN+/S6FcG2CTtQOrHVU=
+@@ -772,6 +776,8 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8m
+ github.com/mwitkow/go-conntrack v0.0.0-20161129095857-cc309e4a2223/go.mod h1:qRWi+5nqEBWmkhHvq77mSJWrCKwh8bxhgT7d/eI7P4U=
+ github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f h1:KUppIJq7/+SVif2QVs3tOP0zanoHgBEVAwHxUSIzRqU=
+ github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f/go.mod h1:qRWi+5nqEBWmkhHvq77mSJWrCKwh8bxhgT7d/eI7P4U=
++github.com/mxschmitt/playwright-go v0.6201.1 h1:KBBDopE+IIdjAp2FIk6zhLcKCCSSx/T6rGjKZmfo/Bs=
++github.com/mxschmitt/playwright-go v0.6201.1/go.mod h1:vLBP2yVO1gokUlb9ENA+YE3VQaVqf2A9BGxcb7aPjMI=
+ github.com/oasdiff/yaml v0.1.1 h1:6nHx+pn9gBRM6YpBlFZFQGCCd1nuvqOBtTD3KKTgGxY=
+ github.com/oasdiff/yaml v0.1.1/go.mod h1:EYJNoyktvWMJ0Hmhx+6qTaqMOsalUaRGT8Sj1hNcegU=
+ github.com/oasdiff/yaml3 v0.0.14 h1:aLJee3hxBK2H5wdXd9iPcIXb93Nty1Ge0pT171eHtkw=
+diff --git a/mcpgrafana.go b/mcpgrafana.go
+index 500eb47..b093edf 100644
+--- a/mcpgrafana.go
++++ b/mcpgrafana.go
+@@ -1,3 +1,5 @@
++// Modified from grafana/mcp-grafana for mcp-grafana-chromeauth; see NOTICE.
++
+ package mcpgrafana
+ 
+ import (
+@@ -26,6 +28,7 @@ import (
+ 	"github.com/go-openapi/strfmt"
+ 	"github.com/grafana/grafana-openapi-client-go/client"
+ 	"github.com/grafana/incident-go"
++	"github.com/grafana/mcp-grafana/v2/chromeauth"
+ 	"github.com/modelcontextprotocol/go-sdk/mcp"
+ 	"github.com/prometheus/prometheus/model/labels"
+ 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+@@ -235,6 +238,29 @@ type TLSConfig struct {
+ 	SkipVerify bool
+ }
+ 
++// ChromeAuthConfig configures browser-based SSO; the browser opens on first use.
++type ChromeAuthConfig struct {
++	// Enabled turns on the browser-based SSO flow.
++	Enabled bool
++
++	// CachePath overrides where the session is persisted on disk.
++	// Defaults to ~/.config/mcp-grafana/session.json.
++	CachePath string
++
++	// SessionTTL overrides how long a cached session is considered valid.
++	// Defaults to 23 hours.
++	SessionTTL time.Duration
++
++	// BrowserChannel selects the browser channel to use, e.g. "chrome", "msedge".
++	// Defaults to Playwright's bundled Chromium.
++	BrowserChannel string
++
++	// LoginOpts holds the lazy SSO login options when ChromeAuth is enabled.
++	// When set, BuildTransport wraps the transport with NewLazyCookieTransport
++	// so the browser login is deferred until the first HTTP request.
++	LoginOpts *chromeauth.LoginOptions
++}
++
+ // Loki guardrail modes for GrafanaConfig.LokiGuardrailMode.
+ const (
+ 	// LokiGuardrailOff disables the Loki query cost guardrail (default).
+@@ -488,6 +514,9 @@ type GrafanaConfig struct {
+ 	// global provider: without it every recording is silently dropped. It
+ 	// mirrors Logger above — the same injection point, for the other signal.
+ 	MeterProvider metric.MeterProvider
++
++	// ChromeAuth configures browser-based SSO; the browser opens on first use.
++	ChromeAuth ChromeAuthConfig
+ }
+ 
+ // HTTPTransport returns the base HTTP transport for this config.
+@@ -603,6 +632,38 @@ func GrafanaConfigFromContext(ctx context.Context) GrafanaConfig {
+ 	return GrafanaConfig{}
+ }
+ 
++// ExtractChromeSessionFromEnv defers the browser SSO login until the first tool call.
++var ExtractChromeSessionFromEnv StdioContextFunc = chromeAuthContext
++
++// ExtractChromeSessionFromHeaders: without it the lazy SSO transport is never installed on HTTP transports and Grafana calls fail with a bare 401.
++var ExtractChromeSessionFromHeaders httpContextFunc = func(ctx context.Context, _ *http.Request) context.Context {
++	return chromeAuthContext(ctx)
++}
++
++// chromeAuthContext sets the lazy SSO login options on the Grafana config so the transport built afterwards opens the SSO browser on first use.
++func chromeAuthContext(ctx context.Context) context.Context {
++	cfg := GrafanaConfigFromContext(ctx)
++	if !cfg.ChromeAuth.Enabled {
++		return ctx
++	}
++	// Skip if static credentials are already available.
++	if cfg.APIKey != "" || cfg.BasicAuth != nil {
++		slog.Debug("Chrome auth enabled but static credentials are present, skipping browser login")
++		return ctx
++	}
++	slog.Debug("Chrome auth enabled; SSO login deferred until first Grafana request")
++	opts := chromeauth.LoginOptions{
++		GrafanaURL:     cfg.URL,
++		CachePath:      cfg.ChromeAuth.CachePath,
++		SessionTTL:     cfg.ChromeAuth.SessionTTL,
++		BrowserChannel: cfg.ChromeAuth.BrowserChannel,
++		// Headless works because the persistent profile replays IdP SSO cookies; CHROMEAUTH_HEADED=1 forces a visible browser for first login / IdP re-auth.
++		Headless: os.Getenv("CHROMEAUTH_HEADED") != "1",
++	}
++	cfg.ChromeAuth.LoginOpts = &opts
++	return WithGrafanaConfig(ctx, cfg)
++}
++
+ // CreateTLSConfig creates a *tls.Config from TLSConfig.
+ // It supports client certificates, custom CA certificates, and the option to skip TLS verification for development environments.
+ func (tc *TLSConfig) CreateTLSConfig() (*tls.Config, error) {
+@@ -1131,6 +1192,11 @@ func BuildTransport(cfg *GrafanaConfig, base http.RoundTripper, opts ...Transpor
+ 		transport = &grafanaTargetTransport{baseURL: cfg.OverrideURL, next: transport}
+ 	}
+ 
++	// Wrap with the lazy cookie transport so startup never opens a browser.
++	if cfg.ChromeAuth.LoginOpts != nil {
++		transport = chromeauth.NewLazyCookieTransport(transport, *cfg.ChromeAuth.LoginOpts)
++	}
++
+ 	return transport, nil
+ }
+ 
+@@ -1815,6 +1881,7 @@ func NewGrafanaClient(ctx context.Context, grafanaURL, apiKey string, auth *url.
+ 						Debug:                     config.Debug,
+ 						Logger:                    config.Logger,
+ 						UserAgent:                 config.UserAgent,
++						ChromeAuth:                config.ChromeAuth,
+ 					}
+ 					wrapped, err := BuildTransport(&oboConfig, base)
+ 					if err != nil {
+@@ -1864,6 +1931,7 @@ func NewGrafanaClient(ctx context.Context, grafanaURL, apiKey string, auth *url.
+ 		SOCKS5ProxyURL:            config.SOCKS5ProxyURL,
+ 		Logger:                    config.Logger,
+ 		UserAgent:                 config.UserAgent,
++		ChromeAuth:                config.ChromeAuth,
+ 	}
+ 	gc := &GrafanaClient{
+ 		GrafanaHTTPAPI: grafanaClient,
+@@ -2142,6 +2210,7 @@ func ComposedStdioContextFunc(config GrafanaConfig) StdioContextFunc {
+ 			return WithGrafanaConfig(ctx, config)
+ 		},
+ 		ExtractGrafanaInfoFromEnv,
++		ExtractChromeSessionFromEnv,
+ 		ExtractGrafanaClientFromEnv,
+ 		ExtractKubernetesClientFromEnv,
+ 		ExtractIncidentClientFromEnv,
+@@ -2160,6 +2229,7 @@ func ComposedHTTPContextFunc(config GrafanaConfig, cache ...*ClientCache) httpCo
+ 			return WithGrafanaConfig(ctx, config)
+ 		},
+ 		ExtractGrafanaInfoFromHeaders,
++		ExtractChromeSessionFromHeaders,
+ 		grafanaExtractor,
+ 		k8sExtractor,
+ 		incidentExtractor,
+-- 
+2.43.0
+
