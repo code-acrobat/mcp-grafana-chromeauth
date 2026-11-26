@@ -120,7 +120,8 @@ CI is offline because the tests are; do not add tests that need a live Grafana.
 
 ## Change rules
 
-- Do not weaken: sha256 verification, the stable-tag filter, the read-only
+- Do not weaken: sha256 verification, the stable-tag filter, the query-cost
+  guardrails (`MCP_GRAFANA_GUARDRAIL_MODE=enforce`), the read-only
   default (`MCP_GRAFANA_READONLY`, `--disable-write`), the `stop_proc` wait, or
   the tag/pin guard. Writes are opt-in per tool, never a default.
 - Keep deployment identifiers out of the repo: the Grafana URL belongs in

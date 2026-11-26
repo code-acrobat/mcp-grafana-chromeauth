@@ -15,6 +15,11 @@ SERVER_LOG="$STATE/server.log"
 KEEPER_LOG="$STATE/keeper.log"
 mkdir -p "$STATE"
 [ -n "${GRAFANA_URL:-}" ] && export GRAFANA_URL="${GRAFANA_URL%/}"
+GUARDRAIL_MODE="${MCP_GRAFANA_GUARDRAIL_MODE:-enforce}"
+case "$GUARDRAIL_MODE" in
+  off|shadow|enforce) ;;
+  *) echo "invalid MCP_GRAFANA_GUARDRAIL_MODE: $GUARDRAIL_MODE (off|shadow|enforce)" >&2; exit 1 ;;
+esac
 
 alive() {
   [ -s "$1" ] || return 1
@@ -44,6 +49,8 @@ write_flags() {
   [ -n "${MCP_GRAFANA_ENABLE_WRITE_TOOLS:-}" ] && printf '%s\n' --enable-write-tools "$MCP_GRAFANA_ENABLE_WRITE_TOOLS"
   [ "${MCP_GRAFANA_ENABLE_QUERY:-false}" = true ] && printf '%s\n' --enable-query
   [ -n "${MCP_GRAFANA_CONFIG:-}" ] && printf '%s\n' --config "$MCP_GRAFANA_CONFIG"
+  printf '%s\n' --prometheus-guardrail-mode "$GUARDRAIL_MODE" --loki-guardrail-mode "$GUARDRAIL_MODE"
+  [ "${MCP_GRAFANA_REQUIRE_SELECTIVE_LABELS:-false}" = true ] && printf '%s\n' --prometheus-guardrail-require-selective-labels
   return 0
 }
 

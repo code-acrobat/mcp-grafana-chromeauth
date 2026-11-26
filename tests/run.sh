@@ -22,11 +22,16 @@ status_out=$(MCP_GRAFANA_ENV=/nonexistent GRAFANA_URL= XDG_STATE_HOME="$TMP" bas
 check "status without config reports unknown session" "$(printf '%s\n' "$status_out" | grep -c 'session     unknown')" "1"
 
 flags() { MCP_GRAFANA_ENV=/nonexistent "$@" bash "$ROOT/bin/mcp-grafana-chromeauth" flags | tr '\n' ' '; }
-check "flags default read-only"  "$(flags env)"                                              "--disable-write "
-check "flags writable opt-out"   "$(flags env MCP_GRAFANA_READONLY=false)"                    ""
-check "flags write tool list"    "$(flags env MCP_GRAFANA_ENABLE_WRITE_TOOLS=create_dashboard,update_dashboard)" "--disable-write --enable-write-tools create_dashboard,update_dashboard "
-check "flags query opt-in"       "$(flags env MCP_GRAFANA_ENABLE_QUERY=true)"                 "--disable-write --enable-query "
-check "flags profile config"     "$(flags env MCP_GRAFANA_CONFIG=/tmp/profile.yaml)"           "--disable-write --config /tmp/profile.yaml "
+G="--prometheus-guardrail-mode enforce --loki-guardrail-mode enforce "
+check "flags default read-only"  "$(flags env)"                                              "--disable-write $G"
+check "flags writable opt-out"   "$(flags env MCP_GRAFANA_READONLY=false)"                    "$G"
+check "flags write tool list"    "$(flags env MCP_GRAFANA_ENABLE_WRITE_TOOLS=create_dashboard,update_dashboard)" "--disable-write --enable-write-tools create_dashboard,update_dashboard $G"
+check "flags query opt-in"       "$(flags env MCP_GRAFANA_ENABLE_QUERY=true)"                 "--disable-write --enable-query $G"
+check "flags profile config"     "$(flags env MCP_GRAFANA_CONFIG=/tmp/profile.yaml)"           "--disable-write --config /tmp/profile.yaml $G"
+check "flags guardrails off"     "$(flags env MCP_GRAFANA_GUARDRAIL_MODE=off)"                "--disable-write --prometheus-guardrail-mode off --loki-guardrail-mode off "
+check "flags guardrails shadow"  "$(flags env MCP_GRAFANA_GUARDRAIL_MODE=shadow)"             "--disable-write --prometheus-guardrail-mode shadow --loki-guardrail-mode shadow "
+check "flags selective labels"   "$(flags env MCP_GRAFANA_REQUIRE_SELECTIVE_LABELS=true)"     "--disable-write $G--prometheus-guardrail-require-selective-labels "
+if MCP_GRAFANA_ENV=/nonexistent MCP_GRAFANA_GUARDRAIL_MODE=bogus bash "$ROOT/bin/mcp-grafana-chromeauth" flags >/dev/null 2>&1; then echo "FAIL invalid guardrail mode accepted"; FAIL=1; else echo "PASS invalid guardrail mode rejected"; fi
 
 if [ -x "$ROOT/bin/mcp-grafana-chromeauth" ] && [ -x "$ROOT/bin/mcp-grafana-install" ]; then echo "PASS scripts executable"; else echo "FAIL scripts not executable"; FAIL=1; fi
 

@@ -60,6 +60,8 @@ login, not one per request.
 | `MCP_GRAFANA_ENABLE_WRITE_TOOLS` | — | comma-separated write tools to keep under the read-only profile |
 | `MCP_GRAFANA_ENABLE_QUERY` | `false` | keep raw-SQL query tools (`--enable-query`) |
 | `MCP_GRAFANA_CONFIG` | — | upstream tool-profile YAML (`--config`) |
+| `MCP_GRAFANA_GUARDRAIL_MODE` | `enforce` | Prometheus + Loki query cost guardrails (`off`, `shadow`, `enforce`) |
+| `MCP_GRAFANA_REQUIRE_SELECTIVE_LABELS` | `false` | require a positive label constraint on PromQL selectors |
 | `MCP_GRAFANA_KEEPER` | `true` | run the session keeper with the server |
 | `MCP_GRAFANA_KEEPER_INTERVAL` | `5m` | keeper ping interval |
 | `CHROMEAUTH_HEADED` | `1` | visible browser for the first login (`0` = headless) |
