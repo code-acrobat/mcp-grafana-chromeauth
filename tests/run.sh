@@ -21,6 +21,13 @@ if release_asset linux mips > /dev/null 2>&1; then echo "FAIL unsupported archit
 status_out=$(MCP_GRAFANA_ENV=/nonexistent GRAFANA_URL= XDG_STATE_HOME="$TMP" bash "$ROOT/bin/mcp-grafana-chromeauth" status 2>/dev/null)
 check "status without config reports unknown session" "$(printf '%s\n' "$status_out" | grep -c 'session     unknown')" "1"
 
+flags() { MCP_GRAFANA_ENV=/nonexistent "$@" bash "$ROOT/bin/mcp-grafana-chromeauth" flags | tr '\n' ' '; }
+check "flags default read-only"  "$(flags env)"                                              "--disable-write "
+check "flags writable opt-out"   "$(flags env MCP_GRAFANA_READONLY=false)"                    ""
+check "flags write tool list"    "$(flags env MCP_GRAFANA_ENABLE_WRITE_TOOLS=create_dashboard,update_dashboard)" "--disable-write --enable-write-tools create_dashboard,update_dashboard "
+check "flags query opt-in"       "$(flags env MCP_GRAFANA_ENABLE_QUERY=true)"                 "--disable-write --enable-query "
+check "flags profile config"     "$(flags env MCP_GRAFANA_CONFIG=/tmp/profile.yaml)"           "--disable-write --config /tmp/profile.yaml "
+
 if [ -x "$ROOT/bin/mcp-grafana-chromeauth" ] && [ -x "$ROOT/bin/mcp-grafana-install" ]; then echo "PASS scripts executable"; else echo "FAIL scripts not executable"; FAIL=1; fi
 
 exit "$FAIL"

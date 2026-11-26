@@ -56,6 +56,10 @@ login, not one per request.
 | `GRAFANA_URL` | — | Grafana base URL |
 | `MCP_GRAFANA_PORT` | `8775` | MCP listener (healthz is port+1) |
 | `MCP_GRAFANA_CACHE` | `~/.config/mcp-grafana-chromeauth/session.json` | session cache + browser profile |
+| `MCP_GRAFANA_READONLY` | `true` | upstream read-only profile (`--disable-write`) |
+| `MCP_GRAFANA_ENABLE_WRITE_TOOLS` | — | comma-separated write tools to keep under the read-only profile |
+| `MCP_GRAFANA_ENABLE_QUERY` | `false` | keep raw-SQL query tools (`--enable-query`) |
+| `MCP_GRAFANA_CONFIG` | — | upstream tool-profile YAML (`--config`) |
 | `MCP_GRAFANA_KEEPER` | `true` | run the session keeper with the server |
 | `MCP_GRAFANA_KEEPER_INTERVAL` | `5m` | keeper ping interval |
 | `CHROMEAUTH_HEADED` | `1` | visible browser for the first login (`0` = headless) |
@@ -65,6 +69,8 @@ export them. The login works with any generic-OAuth Grafana; the session cookie
 must be `grafana_session` (Grafana's default).
 
 ## Maintenance and releases
+
+The wrapper and installer come from the clone (`main`); release tags pin the composed binary.
 
 A scheduled workflow checks the newest upstream tag daily: if the patch still
 applies and the full test suite passes, it bumps the pin, tags

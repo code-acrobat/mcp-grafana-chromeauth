@@ -120,8 +120,9 @@ CI is offline because the tests are; do not add tests that need a live Grafana.
 
 ## Change rules
 
-- Do not weaken: sha256 verification, the stable-tag filter, `--disable-write`,
-  the `stop_proc` wait, or the tag/pin guard.
+- Do not weaken: sha256 verification, the stable-tag filter, the read-only
+  default (`MCP_GRAFANA_READONLY`, `--disable-write`), the `stop_proc` wait, or
+  the tag/pin guard. Writes are opt-in per tool, never a default.
 - Keep deployment identifiers out of the repo: the Grafana URL belongs in
   `~/.config/mcp-grafana-chromeauth/env`, not in code, docs or defaults.
 - Patch changes need `tests/run.sh` and `bin/mcp-grafana-check-upstream --full`

@@ -38,6 +38,15 @@ stop_proc() {
   rm -f "$f"
 }
 
+# write_flags: upstream tool-scope flags; read-only is the default
+write_flags() {
+  [ "${MCP_GRAFANA_READONLY:-true}" = true ] && printf '%s\n' --disable-write
+  [ -n "${MCP_GRAFANA_ENABLE_WRITE_TOOLS:-}" ] && printf '%s\n' --enable-write-tools "$MCP_GRAFANA_ENABLE_WRITE_TOOLS"
+  [ "${MCP_GRAFANA_ENABLE_QUERY:-false}" = true ] && printf '%s\n' --enable-query
+  [ -n "${MCP_GRAFANA_CONFIG:-}" ] && printf '%s\n' --config "$MCP_GRAFANA_CONFIG"
+  return 0
+}
+
 # ponytail: ping truth, not the cache's expiry timestamp — it lies in both directions
 cookie_ok() {
   [ -n "${GRAFANA_URL:-}" ] && [ -f "$CACHE" ] || return 1
@@ -88,8 +97,12 @@ case "${1:-status}" in
       echo "refusing to start: :$HEALTHZ_PORT answers healthz but was not started by this wrapper" >&2; exit 1
     fi
     start_keeper
+    # read-only profile by default; writes stay opt-in per tool (upstream flags)
+    server_flags=()
+    while IFS= read -r f; do server_flags+=("$f"); done < <(write_flags)
     CHROMEAUTH_HEADED="${CHROMEAUTH_HEADED:-1}" setsid "$BIN" -t streamable-http --address "127.0.0.1:$PORT" \
-      --healthz-address "127.0.0.1:$HEALTHZ_PORT" --chrome-auth --chrome-auth-cache "$CACHE" --disable-write \
+      --healthz-address "127.0.0.1:$HEALTHZ_PORT" --chrome-auth --chrome-auth-cache "$CACHE" \
+      ${server_flags[@]+"${server_flags[@]}"} \
       >>"$SERVER_LOG" 2>&1 </dev/null &
     echo $! >"$SERVER_PID"
     i=0; while [ "$i" -lt 10 ]; do healthz && break; sleep 1; i=$((i+1)); done
@@ -105,6 +118,7 @@ case "${1:-status}" in
     stop_proc "$KEEPER_PID" || true
     echo "down"
     ;;
+  flags) write_flags ;;
   status)
     if server_alive && healthz; then echo "server UP   (:${PORT}, healthz :${HEALTHZ_PORT})"; else echo "server DOWN"; fi
     if keeper_alive; then echo "keeper UP   (pid $(cat "$KEEPER_PID"))"; else echo "keeper DOWN"; fi
@@ -120,5 +134,5 @@ case "${1:-status}" in
     fi
     ;;
   *)
-    echo "usage: $0 [up|down|status]" >&2; exit 2 ;;
+    echo "usage: $0 [up|down|status|flags]" >&2; exit 2 ;;
 esac
