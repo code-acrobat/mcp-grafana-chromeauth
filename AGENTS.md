@@ -97,6 +97,10 @@ Never auto-resolve a conflict: when upstream changed the same lines, a "clean"
   makes oauth2-proxy-fronted instances work.
 - Grafana rotates `grafana_session` on `token_rotation_interval_minutes`
   (default 10); the keeper's 5-minute ping keeps short sessions alive.
+- A proxy-fronted Grafana answers an expired session with a **302 to the IdP**,
+  not a 401, and upstream's redirect guard turns that into an error. The keeper
+  treats a redirect (or the guard's error) as dead and re-mints; without that,
+  the keeper would keep a dead session forever.
 - `stop_proc` waits up to 10 s; a Chromium holding the profile can still delay a
   keeper restart. `up` restarts server and keeper when the binary is newer.
 - Ports 8775/8776 are defaults only; healthz is a separate loopback listener.

@@ -14,6 +14,9 @@ API request.
   with a bare 401 (single retry).
 - **Lazy login**: stdio/HTTP servers mint on the first Grafana request, never
   at startup.
+- **Redirects are dead sessions.** A proxy-fronted Grafana answers an expired
+  session with a 302 to the IdP; the keeper re-mints on a redirect instead of
+  waiting for a 401.
 - **Keeper** (`--chrome-auth-keeper`) runs instead of the MCP server: one
   long-lived browser, pings each URL every 5 minutes, persists rotations and
   re-mints a dead session (silently while the IdP session in the profile is

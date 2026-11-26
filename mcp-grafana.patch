@@ -1,19 +1,19 @@
-From 1d072b296539e174b4ab7030df09608c63f0aef0 Mon Sep 17 00:00:00 2001
+From f29e7652684751b787f365b28deef0c21ae4769d Mon Sep 17 00:00:00 2001
 From: Joerg Meltzer <noreply@example.com>
-Date: Thu, 26 Nov 2026 20:05:10 +0100
-Subject: [PATCH] chromeauth: add browser SSO login
+Date: Thu, 26 Nov 2026 20:23:56 +0100
+Subject: [PATCH] chromeauth: re-mint when the IdP redirects (302, not 401)
 
 ---
  chromeauth/cachepath_test.go  |  25 ++
  chromeauth/chromeauth.go      | 770 ++++++++++++++++++++++++++++++++++
  chromeauth/chromeauth_test.go | 653 ++++++++++++++++++++++++++++
- chromeauth/keeper.go          | 270 ++++++++++++
- chromeauth/keeper_test.go     | 298 +++++++++++++
+ chromeauth/keeper.go          | 279 ++++++++++++
+ chromeauth/keeper_test.go     | 332 +++++++++++++++
  cmd/mcp-grafana/main.go       |  59 +++
  go.mod                        |   3 +
  go.sum                        |   6 +
  mcpgrafana.go                 |  70 ++++
- 9 files changed, 2154 insertions(+)
+ 9 files changed, 2197 insertions(+)
  create mode 100644 chromeauth/cachepath_test.go
  create mode 100644 chromeauth/chromeauth.go
  create mode 100644 chromeauth/chromeauth_test.go
@@ -1488,10 +1488,10 @@ index 0000000..39d8a0d
 +}
 diff --git a/chromeauth/keeper.go b/chromeauth/keeper.go
 new file mode 100644
-index 0000000..c0066b3
+index 0000000..d297a17
 --- /dev/null
 +++ b/chromeauth/keeper.go
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,279 @@
 +package chromeauth
 +
 +import (
@@ -1703,6 +1703,10 @@ index 0000000..c0066b3
 +		}
 +		resp, err := client.Do(req)
 +		if err != nil {
++			if strings.Contains(err.Error(), "refusing cross-origin redirect") {
++				slog.Info("Keeper ping redirected to the IdP — session dead, re-minting", "url", grafanaURL)
++				return true
++			}
 +			slog.Warn("Keeper ping failed, keeping session", "url", grafanaURL, "error", err)
 +			return false
 +		}
@@ -1725,6 +1729,11 @@ index 0000000..c0066b3
 +			if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 +				continue // ponytail: rotate-401 retry, single; loop here if Grafana ever rotates twice per ping
 +			}
++		}
++		// A redirect means the request never reached an authenticated Grafana (proxy fronts answer 302, not 401).
++		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
++			slog.Info("Keeper ping redirected — session dead, re-minting", "url", grafanaURL, "status", resp.StatusCode)
++			return true
 +		}
 +		// Only 401 means the session is dead; a 5xx proxy error or odd status is transient and minting would fail too.
 +		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusUnauthorized {
@@ -1764,10 +1773,10 @@ index 0000000..c0066b3
 +}
 diff --git a/chromeauth/keeper_test.go b/chromeauth/keeper_test.go
 new file mode 100644
-index 0000000..c9f0200
+index 0000000..5065659
 --- /dev/null
 +++ b/chromeauth/keeper_test.go
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,332 @@
 +package chromeauth
 +
 +import (
@@ -2066,8 +2075,42 @@ index 0000000..c9f0200
 +		t.Fatalf("rotated cookie not persisted: %+v %v", fresh, err)
 +	}
 +}
++
++func TestPingNeedsMint_RedirectReturnsTrue(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Location", "https://idp.example.com/auth")
++		w.WriteHeader(http.StatusFound)
++	}))
++	defer srv.Close()
++
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession(srv.URL)); err != nil {
++		t.Fatal(err)
++	}
++	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	if !pingNeedsMint(client, srv.URL, cachePath) {
++		t.Fatal("a redirect to the IdP must need a mint")
++	}
++}
++
++type errorTransport func(*http.Request) (*http.Response, error)
++
++func (f errorTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestPingNeedsMint_CrossOriginRedirectErrorReturnsTrue(t *testing.T) {
++	cachePath := filepath.Join(t.TempDir(), "session-x.json")
++	if err := SaveSession(cachePath, keeperTestSession("https://grafana.example.com")); err != nil {
++		t.Fatal(err)
++	}
++	client := &http.Client{Transport: errorTransport(func(*http.Request) (*http.Response, error) {
++		return nil, errors.New("refusing cross-origin redirect from Grafana client (https://grafana.example.com -> https://idp.example.com)")
++	})}
++	if !pingNeedsMint(client, "https://grafana.example.com", cachePath) {
++		t.Fatal("a refused cross-origin redirect must need a mint")
++	}
++}
 diff --git a/cmd/mcp-grafana/main.go b/cmd/mcp-grafana/main.go
-index 05fc77f..8133fab 100644
+index 05fc77f..bdc3f00 100644
 --- a/cmd/mcp-grafana/main.go
 +++ b/cmd/mcp-grafana/main.go
 @@ -1,3 +1,5 @@
@@ -2150,7 +2193,7 @@ index 05fc77f..8133fab 100644
 +			BrowserChannel: gc.chromeAuthBrowserChan,
 +			Headless:       os.Getenv("CHROMEAUTH_HEADED") != "1",
 +			CachePath:      gc.chromeAuthCachePath,
-+			HTTPClient:     &http.Client{Transport: pingTransport, Timeout: 30 * time.Second},
++			HTTPClient:     &http.Client{Transport: pingTransport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 +		}); err != nil {
 +			fmt.Fprintln(os.Stderr, err)
 +			os.Exit(1)
