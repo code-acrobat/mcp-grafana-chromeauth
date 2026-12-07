@@ -1,7 +1,7 @@
-From f29e7652684751b787f365b28deef0c21ae4769d Mon Sep 17 00:00:00 2001
+From b9b2c0d4d57e5cff389451aa44972c81c7934b16 Mon Sep 17 00:00:00 2001
 From: Joerg Meltzer <noreply@example.com>
-Date: Thu, 26 Nov 2026 20:23:56 +0100
-Subject: [PATCH] chromeauth: re-mint when the IdP redirects (302, not 401)
+Date: Mon, 7 Dec 2026 08:49:17 +0100
+Subject: [PATCH] chromeauth: add browser SSO login
 
 ---
  chromeauth/cachepath_test.go  |  25 ++
@@ -2110,7 +2110,7 @@ index 0000000..5065659
 +	}
 +}
 diff --git a/cmd/mcp-grafana/main.go b/cmd/mcp-grafana/main.go
-index 05fc77f..bdc3f00 100644
+index 7b5f1cc..f72e63a 100644
 --- a/cmd/mcp-grafana/main.go
 +++ b/cmd/mcp-grafana/main.go
 @@ -1,3 +1,5 @@
@@ -2127,7 +2127,7 @@ index 05fc77f..bdc3f00 100644
  	"github.com/grafana/mcp-grafana/v2/observability"
  	"github.com/grafana/mcp-grafana/v2/resources"
  	"github.com/grafana/mcp-grafana/v2/tools"
-@@ -166,6 +169,15 @@ type grafanaConfig struct {
+@@ -167,6 +170,15 @@ type grafanaConfig struct {
  
  	maxLokiLogLimit int
  
@@ -2143,7 +2143,7 @@ index 05fc77f..bdc3f00 100644
  	lokiGuardrailMode      string
  	lokiGuardrailMaxBytes  int64
  	lokiGuardrailMaxRange  time.Duration
-@@ -255,6 +267,15 @@ func (gc *grafanaConfig) addFlags() {
+@@ -257,6 +269,15 @@ func (gc *grafanaConfig) addFlags() {
  
  	flag.IntVar(&gc.maxLokiLogLimit, "max-loki-log-limit", tools.MaxLokiLogLimit, "Maximum number of log lines returned per query_loki_logs call")
  
@@ -2159,7 +2159,7 @@ index 05fc77f..bdc3f00 100644
  	flag.StringVar(&gc.lokiGuardrailMode, "loki-guardrail-mode", mcpgrafana.LokiGuardrailOff, "Loki query cost guardrail mode for query_loki_logs and query_loki_patterns: 'off' (default), 'shadow' (evaluate and log queries that would be blocked, but let them run; still pays the index/stats round trip, including for queries a static check already blocks), or 'enforce' (reject blocked queries with rewrite guidance). Falls back to the GRAFANA_LOKI_GUARDRAIL_MODE environment variable when the flag is not set.")
  	flag.Int64Var(&gc.lokiGuardrailMaxBytes, "loki-guardrail-max-bytes", 100<<30, "Maximum bytes a single query_loki_logs call may scan, estimated via Loki's index/stats API before running the query (query_loki_patterns is checked for selector and time range only, since patterns are served by the pattern ingesters). 0 disables the byte-budget check. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_MAX_BYTES environment variable when the flag is not set.")
  	flag.StringVar(&gc.lokiGuardrailOnFailure, "loki-guardrail-on-estimate-failure", mcpgrafana.LokiGuardrailFailureAllow, "What the Loki guardrail does when it cannot assess a query (no stream selector it understands, or the index/stats estimate failed): 'allow' (default) runs the query, 'block' rejects it in enforce mode. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_ON_ESTIMATE_FAILURE environment variable when the flag is not set.")
-@@ -1555,6 +1576,14 @@ func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt
+@@ -1559,6 +1580,14 @@ func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt
  	}
  }
  
@@ -2174,7 +2174,7 @@ index 05fc77f..bdc3f00 100644
  func main() {
  	var transport string
  	flag.StringVar(&transport, "t", "stdio", "Transport type (stdio, sse or streamable-http)")
-@@ -1748,6 +1777,36 @@ func main() {
+@@ -1752,6 +1781,36 @@ func main() {
  			SkipVerify: gc.tlsSkipVerify,
  		}
  	}
@@ -2212,7 +2212,7 @@ index 05fc77f..bdc3f00 100644
  	promEnforcedMatchers, err := tools.ParseEnforcedMatchers(gc.prometheusEnforcedMatchers)
  	if err != nil {
 diff --git a/go.mod b/go.mod
-index 8899b3b..684b696 100644
+index 79ec75d..387df44 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -22,6 +22,7 @@ require (
@@ -2223,7 +2223,7 @@ index 8899b3b..684b696 100644
  	github.com/prometheus/alertmanager v0.35.0
  	github.com/prometheus/client_golang v1.25.0
  	github.com/prometheus/common v0.74.0
-@@ -52,9 +53,11 @@ require (
+@@ -51,9 +52,11 @@ require (
  	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.8 // indirect
  	github.com/aws/aws-sdk-go-v2/service/sns v1.47.5 // indirect
  	github.com/coreos/go-systemd/v22 v22.7.0 // indirect
@@ -2236,10 +2236,10 @@ index 8899b3b..684b696 100644
  	github.com/hashicorp/errwrap v1.1.0 // indirect
  	github.com/hashicorp/go-immutable-radix v1.3.1 // indirect
 diff --git a/go.sum b/go.sum
-index 51a0e96..dfa9aa7 100644
+index bd6fd14..dbe8236 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -291,6 +291,8 @@ github.com/coreos/go-systemd/v22 v22.7.0/go.mod h1:xNUYtjHu2EDXbsxz1i41wouACIwT7
+@@ -180,6 +180,8 @@ github.com/coreos/go-systemd/v22 v22.7.0/go.mod h1:xNUYtjHu2EDXbsxz1i41wouACIwT7
  github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
  github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
  github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
@@ -2248,7 +2248,7 @@ index 51a0e96..dfa9aa7 100644
  github.com/dennwc/varint v1.0.0 h1:kGNFFSSw8ToIy3obO/kKr8U9GZYUAxQEVuix4zfDWzE=
  github.com/dennwc/varint v1.0.0/go.mod h1:hnItb35rvZvJrbTALZtY/iQfDs48JKRG1RPpgziApxA=
  github.com/dustin/go-humanize v1.0.0/go.mod h1:HtrtbFcZ19U5GC7JDqmcUSB87Iq5E25KnS6fMYU6eOk=
-@@ -412,6 +414,8 @@ github.com/go-playground/locales v0.13.0/go.mod h1:taPMhCMXrRLJO55olJkUXHZBHCxTM
+@@ -283,6 +285,8 @@ github.com/go-playground/locales v0.13.0/go.mod h1:taPMhCMXrRLJO55olJkUXHZBHCxTM
  github.com/go-playground/universal-translator v0.17.0/go.mod h1:UkSxE5sNxxRwHyU+Scu5vgOQjsIJAF8j9muTVoKLVtA=
  github.com/go-playground/validator/v10 v10.4.1/go.mod h1:nlOn6nFhuKACm19sB/8EGNn9GlaMV7XkbRSipzJ0Ii4=
  github.com/go-stack/stack v1.8.0/go.mod h1:v0f6uXyyMGvRgIKkXu+yp6POWl0qKG85gN/melR3HDY=
@@ -2256,16 +2256,16 @@ index 51a0e96..dfa9aa7 100644
 +github.com/go-stack/stack v1.8.1/go.mod h1:dcoOX6HbPZSZptuspn9bctJ+N/CnF5gGygcUP3XYfe4=
  github.com/go-viper/mapstructure/v2 v2.5.0 h1:vM5IJoUAy3d7zRSVtIwQgBj7BiWtMPfmPEgAXnvj1Ro=
  github.com/go-viper/mapstructure/v2 v2.5.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
- github.com/goccy/go-json v0.10.6 h1:p8HrPJzOakx/mn/bQtjgNjdTcN+/S6FcG2CTtQOrHVU=
-@@ -772,6 +776,8 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8m
+ github.com/goccy/go-json v0.12.0 h1:pD+oWouAiz4yruwXIt/iT+lOMeyhr1aTtxzaMP/RgVI=
+@@ -594,6 +598,8 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8m
  github.com/mwitkow/go-conntrack v0.0.0-20161129095857-cc309e4a2223/go.mod h1:qRWi+5nqEBWmkhHvq77mSJWrCKwh8bxhgT7d/eI7P4U=
  github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f h1:KUppIJq7/+SVif2QVs3tOP0zanoHgBEVAwHxUSIzRqU=
  github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f/go.mod h1:qRWi+5nqEBWmkhHvq77mSJWrCKwh8bxhgT7d/eI7P4U=
 +github.com/mxschmitt/playwright-go v0.6201.1 h1:KBBDopE+IIdjAp2FIk6zhLcKCCSSx/T6rGjKZmfo/Bs=
 +github.com/mxschmitt/playwright-go v0.6201.1/go.mod h1:vLBP2yVO1gokUlb9ENA+YE3VQaVqf2A9BGxcb7aPjMI=
- github.com/oasdiff/yaml v0.1.1 h1:6nHx+pn9gBRM6YpBlFZFQGCCd1nuvqOBtTD3KKTgGxY=
- github.com/oasdiff/yaml v0.1.1/go.mod h1:EYJNoyktvWMJ0Hmhx+6qTaqMOsalUaRGT8Sj1hNcegU=
- github.com/oasdiff/yaml3 v0.0.14 h1:aLJee3hxBK2H5wdXd9iPcIXb93Nty1Ge0pT171eHtkw=
+ github.com/oklog/run v1.2.0 h1:O8x3yXwah4A73hJdlrwo/2X6J62gE5qTMusH0dvz60E=
+ github.com/oklog/run v1.2.0/go.mod h1:mgDbKRSwPhJfesJ4PntqFUbKQRZ50NgmZTSPlFA0YFk=
+ github.com/oklog/ulid/v2 v2.1.2 h1:IEclFb9JNvzYA6MW2SCxbLzcHTVsfqm3PrqGQJH5zec=
 diff --git a/mcpgrafana.go b/mcpgrafana.go
 index 500eb47..b093edf 100644
 --- a/mcpgrafana.go
