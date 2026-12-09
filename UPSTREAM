@@ -1,2 +1,2 @@
 GRAFANA_UPSTREAM=https://github.com/grafana/mcp-grafana
-GRAFANA_REF=v2.5.0
+GRAFANA_REF=v2.6.0

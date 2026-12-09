@@ -53,7 +53,7 @@ attention") and fails the run.
 Playbook when the patch no longer applies:
 
 ```bash
-TAG=v2.5.0
+TAG=v2.6.0
 src=$(mktemp -d)
 git clone --depth 1 --branch "$TAG" https://github.com/grafana/mcp-grafana "$src"
 cd "$src"
