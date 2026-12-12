@@ -1,8 +1,11 @@
-From 048ed94112d71e643d765caa6fa35783e15d9844 Mon Sep 17 00:00:00 2001
+From 879c03d09c9d639255d80a431e673f6dba37c905 Mon Sep 17 00:00:00 2001
 From: Joerg Meltzer <noreply@example.com>
-Date: Wed, 9 Dec 2026 08:20:51 +0100
+Date: Sat, 12 Dec 2026 11:44:22 +0100
 Subject: [PATCH] chromeauth: add browser SSO login
 
+The load also refreshes golang.org/x/net to v0.64.0 (GO-2026-7052) and
+x/crypto to v0.60.0 as its requirement, so the delta scan is clean with
+Go 1.27.5.
 ---
  chromeauth/cachepath_test.go  |  25 ++
  chromeauth/chromeauth.go      | 770 ++++++++++++++++++++++++++++++++++
@@ -10,10 +13,10 @@ Subject: [PATCH] chromeauth: add browser SSO login
  chromeauth/keeper.go          | 279 ++++++++++++
  chromeauth/keeper_test.go     | 332 +++++++++++++++
  cmd/mcp-grafana/main.go       |  59 +++
- go.mod                        |   3 +
- go.sum                        |   9 +-
+ go.mod                        |   7 +-
+ go.sum                        |  13 +-
  mcpgrafana.go                 |  70 ++++
- 9 files changed, 2199 insertions(+), 1 deletion(-)
+ 9 files changed, 2205 insertions(+), 3 deletions(-)
  create mode 100644 chromeauth/cachepath_test.go
  create mode 100644 chromeauth/chromeauth.go
  create mode 100644 chromeauth/chromeauth_test.go
@@ -2110,7 +2113,7 @@ index 0000000..5065659
 +	}
 +}
 diff --git a/cmd/mcp-grafana/main.go b/cmd/mcp-grafana/main.go
-index b23b579..f269c50 100644
+index 2a3c538..79f1f7b 100644
 --- a/cmd/mcp-grafana/main.go
 +++ b/cmd/mcp-grafana/main.go
 @@ -1,3 +1,5 @@
@@ -2159,7 +2162,7 @@ index b23b579..f269c50 100644
  	flag.StringVar(&gc.lokiGuardrailMode, "loki-guardrail-mode", mcpgrafana.LokiGuardrailOff, "Loki query cost guardrail mode for query_loki_logs and query_loki_patterns: 'off' (default), 'shadow' (evaluate and log queries that would be blocked, but let them run; still pays the index/stats round trip, including for queries a static check already blocks), or 'enforce' (reject blocked queries with rewrite guidance). Falls back to the GRAFANA_LOKI_GUARDRAIL_MODE environment variable when the flag is not set.")
  	flag.Int64Var(&gc.lokiGuardrailMaxBytes, "loki-guardrail-max-bytes", 100<<30, "Maximum bytes a single query_loki_logs call may scan, estimated via Loki's index/stats API before running the query (query_loki_patterns is checked for selector and time range only, since patterns are served by the pattern ingesters). 0 disables the byte-budget check. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_MAX_BYTES environment variable when the flag is not set.")
  	flag.StringVar(&gc.lokiGuardrailOnFailure, "loki-guardrail-on-estimate-failure", mcpgrafana.LokiGuardrailFailureAllow, "What the Loki guardrail does when it cannot assess a query (no stream selector it understands, or the index/stats estimate failed): 'allow' (default) runs the query, 'block' rejects it in enforce mode. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_ON_ESTIMATE_FAILURE environment variable when the flag is not set.")
-@@ -1629,6 +1650,14 @@ func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt
+@@ -1634,6 +1655,14 @@ func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt
  	}
  }
  
@@ -2174,7 +2177,7 @@ index b23b579..f269c50 100644
  func main() {
  	var transport string
  	flag.StringVar(&transport, "t", "stdio", "Transport type (stdio, sse or streamable-http)")
-@@ -1825,6 +1854,36 @@ func main() {
+@@ -1830,6 +1859,36 @@ func main() {
  			SkipVerify: gc.tlsSkipVerify,
  		}
  	}
@@ -2212,7 +2215,7 @@ index b23b579..f269c50 100644
  	promEnforcedMatchers, err := tools.ParseEnforcedMatchers(gc.prometheusEnforcedMatchers)
  	if err != nil {
 diff --git a/go.mod b/go.mod
-index cadd0a6..5ca2104 100644
+index cadd0a6..2cc5022 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -24,6 +24,7 @@ require (
@@ -2223,6 +2226,15 @@ index cadd0a6..5ca2104 100644
  	github.com/prometheus/alertmanager v0.35.1
  	github.com/prometheus/client_golang v1.25.0
  	github.com/prometheus/common v0.74.0
+@@ -42,7 +43,7 @@ require (
+ 	go.opentelemetry.io/otel/sdk/metric v1.48.0
+ 	go.opentelemetry.io/otel/trace v1.48.0
+ 	go.opentelemetry.io/proto/otlp v1.11.1
+-	golang.org/x/net v0.63.0
++	golang.org/x/net v0.64.0
+ 	golang.org/x/sync v0.25.0
+ 	golang.org/x/tools v0.53.0
+ 	google.golang.org/protobuf v1.36.12
 @@ -77,6 +78,7 @@ require (
  	github.com/clipperhouse/displaywidth v0.11.0 // indirect
  	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
@@ -2239,8 +2251,17 @@ index cadd0a6..5ca2104 100644
  	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
  	github.com/goccy/go-json v0.12.0 // indirect
  	github.com/gogo/googleapis v1.4.1 // indirect
+@@ -198,7 +201,7 @@ require (
+ 	go.uber.org/multierr v1.11.0 // indirect
+ 	go.yaml.in/yaml/v2 v2.4.5 // indirect
+ 	go.yaml.in/yaml/v3 v3.0.6 // indirect
+-	golang.org/x/crypto v0.59.0 // indirect
++	golang.org/x/crypto v0.60.0 // indirect
+ 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
+ 	golang.org/x/mod v0.43.0 // indirect
+ 	golang.org/x/oauth2 v0.38.0 // indirect
 diff --git a/go.sum b/go.sum
-index 7988d40..4874c10 100644
+index 7988d40..235b28c 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -182,6 +182,8 @@ github.com/coreos/go-systemd/v22 v22.7.0/go.mod h1:xNUYtjHu2EDXbsxz1i41wouACIwT7
@@ -2281,6 +2302,24 @@ index 7988d40..4874c10 100644
  github.com/oklog/run v1.2.0 h1:O8x3yXwah4A73hJdlrwo/2X6J62gE5qTMusH0dvz60E=
  github.com/oklog/run v1.2.0/go.mod h1:mgDbKRSwPhJfesJ4PntqFUbKQRZ50NgmZTSPlFA0YFk=
  github.com/oklog/ulid/v2 v2.1.2 h1:IEclFb9JNvzYA6MW2SCxbLzcHTVsfqm3PrqGQJH5zec=
+@@ -838,6 +845,8 @@ golang.org/x/crypto v0.0.0-20211108221036-ceb1ce70b4fa/go.mod h1:GvvjBRRGRdwPK5y
+ golang.org/x/crypto v0.0.0-20220411220226-7b82a4e95df4/go.mod h1:IxCIyHEi3zRg3s0A5j5BB6A9Jmi73HwBIUl50j+osU4=
+ golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
+ golang.org/x/crypto v0.59.0/go.mod h1:veDyUwATGs3c+vN3VfTbzViMGXeTBk3WyhBOkn+F/4U=
++golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=
++golang.org/x/crypto v0.60.0/go.mod h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=
+ golang.org/x/exp v0.0.0-20190121172915-509febef88a4/go.mod h1:CJ0aWSM057203Lf6IL+f9T1iT9GByDxfZKAQTCR3kQA=
+ golang.org/x/exp v0.0.0-20190306152737-a1d7652674e8/go.mod h1:CJ0aWSM057203Lf6IL+f9T1iT9GByDxfZKAQTCR3kQA=
+ golang.org/x/exp v0.0.0-20190510132918-efd6b22b2522/go.mod h1:ZjyILWgesfNpC6sMxTJOJm9Kp84zZh5NQWvqDGG3Qr8=
+@@ -926,6 +935,8 @@ golang.org/x/net v0.0.0-20220425223048-2871e0cb64e4/go.mod h1:CfG3xpIq0wQ8r1q4Su
+ golang.org/x/net v0.0.0-20220520000938-2e3eb7b945c2/go.mod h1:CfG3xpIq0wQ8r1q4Su4UZFWDARRcnwPjda9FqA0JpMk=
+ golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
+ golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
++golang.org/x/net v0.64.0 h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=
++golang.org/x/net v0.64.0/go.mod h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=
+ golang.org/x/oauth2 v0.0.0-20180821212333-d2e6202438be/go.mod h1:N/0e6XlmueqKjAGxoOufVs8QHGRruUQn6yWY3a++T0U=
+ golang.org/x/oauth2 v0.0.0-20190226205417-e64efc72b421/go.mod h1:gOpvHmFTYa4IltrdGE7lF6nIHvwfUNPOp7c8zoXwtLw=
+ golang.org/x/oauth2 v0.0.0-20190604053449-0f29369cfe45/go.mod h1:gOpvHmFTYa4IltrdGE7lF6nIHvwfUNPOp7c8zoXwtLw=
 diff --git a/mcpgrafana.go b/mcpgrafana.go
 index 39e36f1..a7e9eb5 100644
 --- a/mcpgrafana.go
