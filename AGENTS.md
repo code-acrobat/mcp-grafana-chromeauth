@@ -118,6 +118,12 @@ Never auto-resolve a conflict: when upstream changed the same lines, a "clean"
 
 CI is offline because the tests are; do not add tests that need a live Grafana.
 
+The `upstream` scan is two different problems wearing one red X: **stdlib**
+findings clear when `1.27.x` moves — `setup-go` can lag a fresh Go patch release
+by a day, so rerun before assuming the patch broke (2026-12-12: five stdlib
+findings, fixed by 1.27.5 alone) — while **module** findings have to live in the
+delta (`GO-2026-7052` needed `x/net v0.64.0` in the patch).
+
 ## Change rules
 
 - Do not weaken: sha256 verification, the stable-tag filter, the query-cost
