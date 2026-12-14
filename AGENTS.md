@@ -119,10 +119,11 @@ Never auto-resolve a conflict: when upstream changed the same lines, a "clean"
 CI is offline because the tests are; do not add tests that need a live Grafana.
 
 The `upstream` scan is two different problems wearing one red X: **stdlib**
-findings clear when `1.27.x` moves — `setup-go` can lag a fresh Go patch release
-by a day, so rerun before assuming the patch broke (2026-12-12: five stdlib
-findings, fixed by 1.27.5 alone) — while **module** findings have to live in the
-delta (`GO-2026-7052` needed `x/net v0.64.0` in the patch).
+findings clear when `1.27.x` moves — every Go step sets `check-latest: true`,
+without which `setup-go` reuses the runner's cached patch release indefinitely
+(2026-12-13: three red runs, all Go 1.27.4 against findings fixed in 1.27.5; the
+run's `go version` line names the toolchain) — while **module** findings have to
+live in the delta (`GO-2026-7052` needed `x/net v0.64.0` in the patch).
 
 ## Change rules
 

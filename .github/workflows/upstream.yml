@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
+          check-latest: true
           cache: false
       - name: check and act
         env:
@@ -45,11 +46,7 @@ jobs:
               git push origin "$TAG"
               gh workflow run release.yml --ref "$TAG"
               ;;
-            3|4)
-              gh issue list --state open --search '"upstream bump needs attention" in:title' --json number --jq '.[].number' | grep -q . \
-                || gh issue create --title "upstream bump needs attention" --body-file upstream-check.log
-              exit 1
-              ;;
+            3|4) exit 1 ;;
             *)
               echo "check exited $code (offline/fetch failure?) — see upstream-check.log"
               exit 1
@@ -61,3 +58,16 @@ jobs:
           . ./lib/compose
           src=$(compose_prepare "$GRAFANA_REF")
           ( cd "$src" && go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./... )
+      - name: report
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh issue list --state open --search '"upstream bump needs attention" in:title' --json number --jq '.[].number' | grep -q .; then
+            exit 0
+          fi
+          {
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            cat upstream-check.log 2>/dev/null || true
+          } | gh issue create --title "upstream bump needs attention" --body-file -
