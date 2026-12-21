@@ -122,8 +122,9 @@ The `upstream` scan is two different problems wearing one red X: **stdlib**
 findings clear when `1.27.x` moves — every Go step sets `check-latest: true`,
 without which `setup-go` reuses the runner's cached patch release indefinitely
 (2026-12-13: three red runs, all Go 1.27.4 against findings fixed in 1.27.5; the
-run's `go version` line names the toolchain) — while **module** findings have to
-live in the delta (`GO-2026-7052` needed `x/net v0.64.0` in the patch).
+run's `go version` line names the toolchain) — while **module** findings live in
+the delta only while upstream lacks the fixed version (`GO-2026-7052` needed
+`x/net v0.64.0` in the patch until upstream v2.10.0 carried it).
 
 ## Change rules
 
